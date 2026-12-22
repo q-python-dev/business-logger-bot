@@ -1,0 +1,771 @@
+﻿import asyncio
+import html
+import os
+import sqlite3
+from datetime import datetime
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command
+from aiogram.types import (BusinessConnection, BusinessMessagesDeleted,
+                           CallbackQuery, FSInputFile, InlineKeyboardButton,
+                           InlineKeyboardMarkup, KeyboardButton, Message,
+                           ReplyKeyboardMarkup)
+from PIL import Image, ImageDraw, ImageFont
+
+# ==========================================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+# ==========================================
+
+DB_PATH = "business_log.db"
+MEDIA_DIR = "media"
+CARDS_DIR = "cards"
+
+os.makedirs(MEDIA_DIR, exist_ok=True)
+os.makedirs(CARDS_DIR, exist_ok=True)
+
+PENDING_VIEW_ONCE = set()   # (owner_id, chat_id, message_id)
+PROCESSING_VIEW = set()     # защита от параллельного скачивания
+
+db = sqlite3.connect(DB_PATH, check_same_thread=False)
+db.row_factory = sqlite3.Row
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("""
+CREATE TABLE IF NOT EXISTS connections (
+    conn_id TEXT PRIMARY KEY,
+    owner_id INTEGER NOT NULL,
+    user_chat_id INTEGER,
+    enabled INTEGER DEFAULT 1,
+    log_own INTEGER DEFAULT 0,
+    created_at TEXT
+)
+""")
+db.commit()
+
+
+def migrate_db():
+    row = db.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'"
+    ).fetchone()
+    if not row:
+        db.execute("""
+        CREATE TABLE messages (
+            owner_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            user_id INTEGER,
+            username TEXT,
+            date TEXT,
+            text TEXT,
+            media_type TEXT,
+            file_path TEXT,
+            deleted INTEGER DEFAULT 0,
+            PRIMARY KEY (owner_id, chat_id, message_id)
+        )
+        """)
+        db.commit()
+        return
+
+    sql = row["sql"] if isinstance(row, sqlite3.Row) else row[0]
+    if "PRIMARY KEY (owner_id, chat_id, message_id)" not in sql:
+        print("Migrating messages table to composite PK (owner_id, chat_id, message_id)...")
+        db.execute("ALTER TABLE messages RENAME TO messages_old")
+        db.execute("""
+        CREATE TABLE messages (
+            owner_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            user_id INTEGER,
+            username TEXT,
+            date TEXT,
+            text TEXT,
+            media_type TEXT,
+            file_path TEXT,
+            deleted INTEGER DEFAULT 0,
+            PRIMARY KEY (owner_id, chat_id, message_id)
+        )
+        """)
+        db.execute("""
+        INSERT OR IGNORE INTO messages
+            (owner_id, chat_id, message_id, user_id, username, date,
+             text, media_type, file_path, deleted)
+        SELECT COALESCE(owner_id, 0), chat_id, message_id, user_id, username, date,
+               text, media_type, file_path, deleted
+        FROM messages_old
+        """)
+        db.execute("DROP TABLE messages_old")
+        db.commit()
+
+
+migrate_db()
+
+
+def esc(s: str) -> str:
+    return html.escape(s or "", quote=False)
+
+
+def trim_caption(s: str, limit: int = 1024) -> str:
+    return s if len(s) <= limit else s[:limit - 3] + "..."
+
+
+def upsert_conn(conn_id, owner_id, user_chat_id, enabled):
+    db.execute("""
+    INSERT INTO connections (conn_id, owner_id, user_chat_id, enabled, created_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(conn_id) DO UPDATE SET
+        owner_id=excluded.owner_id,
+        user_chat_id=COALESCE(excluded.user_chat_id, connections.user_chat_id),
+        enabled=excluded.enabled
+    """, (conn_id, owner_id, user_chat_id, int(enabled),
+          datetime.now().isoformat(timespec="seconds")))
+    db.commit()
+
+
+def get_conn(conn_id):
+    if not conn_id:
+        return None
+    return db.execute(
+        "SELECT * FROM connections WHERE conn_id=?", (conn_id,)
+    ).fetchone()
+
+
+def get_user_chat(owner_id):
+    row = db.execute(
+        "SELECT user_chat_id FROM connections WHERE owner_id=? "
+        "AND user_chat_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+        (owner_id,)
+    ).fetchone()
+    return row["user_chat_id"] if row else None
+
+
+def get_log_own(owner_id) -> bool:
+    row = db.execute(
+        "SELECT MAX(log_own) AS m FROM connections WHERE owner_id=?", (owner_id,)
+    ).fetchone()
+    return bool(row and row["m"])
+
+
+def set_log_own(owner_id, value: bool):
+    db.execute("UPDATE connections SET log_own=? WHERE owner_id=?",
+               (int(value), owner_id))
+    db.commit()
+
+
+async def ensure_conn(bot: Bot, conn_id):
+    conn = get_conn(conn_id)
+    if conn:
+        return conn
+    if not conn_id:
+        return None
+    try:
+        bc = await bot.get_business_connection(conn_id)
+        owner_id = bc.user.id
+        user_chat_id = getattr(bc, "user_chat_id", None) or owner_id
+        upsert_conn(conn_id, owner_id, user_chat_id, bc.is_enabled)
+        return get_conn(conn_id)
+    except Exception as e:
+        print("ensure_conn error:", e)
+        return None
+
+
+def save_msg(owner_id, chat_id, message_id, user_id, username, date,
+             text, mtype, fpath):
+    db.execute("""
+    INSERT INTO messages (owner_id, chat_id, message_id, user_id, username,
+                          date, text, media_type, file_path)
+    VALUES (?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(owner_id, chat_id, message_id) DO UPDATE SET
+        user_id=COALESCE(excluded.user_id, messages.user_id),
+        username=COALESCE(excluded.username, messages.username),
+        text=excluded.text,
+        media_type=COALESCE(excluded.media_type, messages.media_type),
+        file_path=COALESCE(excluded.file_path, messages.file_path)
+    """, (owner_id, chat_id, message_id, user_id, username, date,
+          text, mtype, fpath))
+    db.commit()
+
+
+def get_msg(owner_id, chat_id, message_id):
+    return db.execute(
+        "SELECT * FROM messages WHERE owner_id=? AND chat_id=? AND message_id=?",
+        (owner_id, chat_id, message_id)
+    ).fetchone()
+
+
+def get_msg_any(chat_id, message_id):
+    return db.execute(
+        "SELECT * FROM messages WHERE chat_id=? AND message_id=? ORDER BY rowid DESC LIMIT 1",
+        (chat_id, message_id)
+    ).fetchone()
+
+
+def update_text(owner_id, chat_id, message_id, text):
+    db.execute(
+        "UPDATE messages SET text=? WHERE owner_id=? AND chat_id=? AND message_id=?",
+        (text, owner_id, chat_id, message_id)
+    )
+    db.commit()
+
+
+def mark_deleted(owner_id, chat_id, message_id):
+    db.execute(
+        "UPDATE messages SET deleted=1 WHERE owner_id=? AND chat_id=? AND message_id=?",
+        (owner_id, chat_id, message_id)
+    )
+    db.commit()
+
+
+def stats_for_owner(owner_id):
+    total = db.execute(
+        "SELECT COUNT(*) AS c FROM messages WHERE owner_id=?", (owner_id,)
+    ).fetchone()["c"]
+    deleted = db.execute(
+        "SELECT COUNT(*) AS c FROM messages WHERE owner_id=? AND deleted=1",
+        (owner_id,)
+    ).fetchone()["c"]
+    return total, deleted
+
+
+def detect_media(msg: Message):
+    if msg.photo:
+        return "photo", msg.photo[-1].file_id, ".jpg"
+    if msg.video_note:
+        return "video_note", msg.video_note.file_id, ".mp4"
+    if msg.video:
+        return "video", msg.video.file_id, ".mp4"
+    if msg.animation:
+        return "gif", msg.animation.file_id, ".mp4"
+    if msg.document:
+        return "document", msg.document.file_id, ".bin"
+    return None, None, None
+
+
+def who_label(msg: Message):
+    u = msg.from_user
+    if not u:
+        return None, "Кто-то"
+    name = u.username or (u.full_name or str(u.id))
+    return u.id, name
+
+
+def user_link(uid, name):
+    if uid:
+        return f'<a href="tg://user?id={uid}">{esc(name)}</a>'
+    return esc(name)
+
+
+def get_font(size, bold=False):
+    paths = [
+        r"C:\Windows\Fonts\segoeuib.ttf" if bold else r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf" if bold else r"C:\Windows\Fonts\arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold
+        else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    for p in paths:
+        if os.path.exists(p):
+            try:
+                return ImageFont.truetype(p, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def wrap_text(draw, text, font, max_width):
+    words = text.split()
+    lines, cur = [], ""
+    for w in words:
+        test = (cur + " " + w).strip()
+        if draw.textlength(test, font=font) <= max_width:
+            cur = test
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def make_card(num: int, text: str, out_path: str):
+    W, H = 900, 300
+    img = Image.new("RGB", (W, H), "white")
+    d = ImageDraw.Draw(img)
+
+    d.ellipse((40, 100, 140, 200), fill="#111111")
+    f_num = get_font(56, bold=True)
+    d.text((90, 150), str(num), fill="white", font=f_num, anchor="mm")
+
+    f_txt = get_font(38, bold=True)
+    lines = wrap_text(d, text, f_txt, 560)
+    total_h = len(lines) * 48
+    y = (H - total_h) // 2
+    for line in lines:
+        d.text((180, y), line, fill="#111111", font=f_txt)
+        y += 48
+
+    d.line((760, 40, 760, 260), fill="#E0E0E0", width=3)
+    d.rounded_rectangle((800, 110, 860, 190), radius=12, outline="#111111", width=5)
+    d.line((815, 150, 845, 150), fill="#111111", width=5)
+    d.line((830, 135, 830, 165), fill="#111111", width=5)
+
+    img.save(out_path)
+
+
+def ensure_cards(bot_username: str):
+    steps = [
+        ("Откройте свой профиль,\nнажмите «Изм.»", "card1.png"),
+        ("Прокрутите вниз\nи найдите\n«Автоматизация чатов»", "card2.png"),
+        (f"Введите @{bot_username}\nи нажмите «Добавить»", "card3.png"),
+    ]
+    paths = []
+    for i, (txt, fname) in enumerate(steps, 1):
+        p = os.path.join(CARDS_DIR, fname)
+        if not os.path.exists(p):
+            make_card(i, txt, p)
+        paths.append(p)
+    return paths
+
+
+def bottom_menu():
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="Меню")]],
+        resize_keyboard=True
+    )
+
+
+def start_inline(bot_username: str):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"Скопировать @{bot_username}",
+                              callback_data="copy_username")],
+        [InlineKeyboardButton(text="Подробная инструкция",
+                              callback_data="full_help")],
+    ])
+
+
+def skip_inline():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Пропустить", callback_data="skip_msg")]
+    ])
+
+
+def menu_inline(owner_id: int):
+    log_own = get_log_own(owner_id)
+    toggle_label = f"⚙️ Логировать мои действия: {'ВКЛ' if log_own else 'ВЫКЛ'}"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📊 Статус", callback_data="menu_status")],
+        [InlineKeyboardButton(text="🕘 Последние логи", callback_data="menu_last")],
+        [InlineKeyboardButton(text=toggle_label, callback_data="toggle_log_own")],
+        [InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help")],
+        [InlineKeyboardButton(text="🧹 Очистить мою базу", callback_data="menu_clear")],
+    ])
+
+
+dp = Dispatcher()
+
+
+async def send_log(bot: Bot, chat_id: int, header: str, body_html: str,
+                   media_path: str | None = None, mtype: str | None = None,
+                   with_skip: bool = False):
+    kb = skip_inline() if with_skip else None
+    text = f"<b>{header}</b>\n\n{body_html}" if body_html else f"<b>{header}</b>"
+
+    if media_path and os.path.exists(media_path):
+        cap = trim_caption(text)
+        if mtype == "photo":
+            await bot.send_photo(chat_id, FSInputFile(media_path), caption=cap,
+                                 parse_mode="HTML", reply_markup=kb)
+            return
+        if mtype == "video_note":
+            try:
+                await bot.send_video(chat_id, FSInputFile(media_path), caption=cap,
+                                     parse_mode="HTML", reply_markup=kb)
+            except Exception as e:
+                print("send_video for video_note failed, fallback:", e)
+                await bot.send_video_note(chat_id, FSInputFile(media_path))
+                await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
+            return
+        if mtype in ("video", "gif"):
+            await bot.send_video(chat_id, FSInputFile(media_path), caption=cap,
+                                 parse_mode="HTML", reply_markup=kb)
+            return
+        if mtype == "document":
+            await bot.send_document(chat_id, FSInputFile(media_path), caption=cap,
+                                    parse_mode="HTML", reply_markup=kb)
+            return
+
+    await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
+
+
+@dp.message(Command("start"))
+async def cmd_start(msg: Message, bot: Bot):
+    if msg.chat.type != "private":
+        return
+    me = await bot.get_me()
+    cards = ensure_cards(me.username)
+
+    for p in cards:
+        await msg.answer_photo(FSInputFile(p))
+
+    await msg.answer(
+        "Подключите бота к аккаунту, чтобы он мог помочь вам в переписке в нужный момент.",
+        reply_markup=start_inline(me.username)
+    )
+    await msg.answer("Готово! Кнопка «Меню» всегда внизу.",
+                     reply_markup=bottom_menu())
+
+
+@dp.callback_query(F.data == "copy_username")
+async def cb_copy_username(cb: CallbackQuery, bot: Bot):
+    me = await bot.get_me()
+    await cb.message.answer(f"<code>@{me.username}</code>", parse_mode="HTML")
+    await cb.answer("Нажми на юзернейм выше, чтобы скопировать")
+
+
+@dp.callback_query(F.data == "full_help")
+async def cb_full_help(cb: CallbackQuery):
+    await cb.message.answer(
+        "<b>Как подключить:</b>\n"
+        "1. Откройте профиль → «Изм.» (карандаш).\n"
+        "2. Пролистайте вниз до «Автоматизация чатов».\n"
+        "3. Введите юзернейм бота и нажмите «Добавить».\n"
+        "4. Выберите «Все личные чаты, кроме…».\n\n"
+        "<b>Как сохранять одноразовые (view-once):</b>\n"
+        "Когда приходит одноразовое фото/видео/кружок, <b>не открывайте его</b> — "
+        "нажмите «Ответить» (reply) на это сообщение и отправьте любой текст "
+        "(например «.»). Бот сразу пришлёт файл сюда.",
+        parse_mode="HTML"
+    )
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "skip_msg")
+async def cb_skip_msg(cb: CallbackQuery):
+    try:
+        await cb.message.delete()
+    except Exception:
+        pass
+    await cb.answer()
+
+
+@dp.message(F.text == "Меню")
+@dp.message(Command("menu"))
+async def cmd_menu(msg: Message):
+    if msg.chat.type != "private":
+        return
+    await msg.answer("<b>Главное меню</b>", parse_mode="HTML",
+                     reply_markup=menu_inline(msg.from_user.id))
+
+
+@dp.callback_query(F.data == "menu_status")
+async def cb_status(cb: CallbackQuery):
+    uid = cb.from_user.id
+    total, deleted = stats_for_owner(uid)
+    conns = db.execute(
+        "SELECT conn_id, enabled, log_own FROM connections WHERE owner_id=?",
+        (uid,)
+    ).fetchall()
+    conn_lines = "\n".join(
+        f"• <code>{c['conn_id']}</code> — {'вкл' if c['enabled'] else 'выкл'}"
+        for c in conns
+    ) or "(нет подключений)"
+    text = (
+        f"<b>📊 Статус</b>\n"
+        f"Сообщений в базе: <b>{total}</b>\n"
+        f"Удалено зафиксировано: <b>{deleted}</b>\n"
+        f"Логирование моих действий: "
+        f"<b>{'ВКЛ' if get_log_own(uid) else 'ВЫКЛ'}</b>\n"
+        f"Подключения:\n{conn_lines}"
+    )
+    await cb.message.answer(text, parse_mode="HTML")
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "menu_last")
+async def cb_last(cb: CallbackQuery):
+    uid = cb.from_user.id
+    rows = db.execute(
+        "SELECT chat_id, message_id, username, text, media_type, deleted "
+        "FROM messages WHERE owner_id=? ORDER BY rowid DESC LIMIT 10",
+        (uid,)
+    ).fetchall()
+    if not rows:
+        out = "Пока пусто."
+    else:
+        lines = []
+        for r in rows:
+            flag = "🗑" if r["deleted"] else ("🖼" if r["media_type"] else "💬")
+            preview = (r["text"] or f"[{r['media_type'] or 'текст'}]")[:40].replace("\n", " ")
+            lines.append(
+                f"{flag} {esc(r['username'] or str(r['chat_id']))} "
+                f"#{r['message_id']}: {esc(preview)}"
+            )
+        out = "<b>🕘 Последние 10 событий</b>\n" + "\n".join(lines)
+    await cb.message.answer(out, parse_mode="HTML")
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "toggle_log_own")
+async def cb_toggle_log_own(cb: CallbackQuery):
+    uid = cb.from_user.id
+    new_val = not get_log_own(uid)
+    set_log_own(uid, new_val)
+    try:
+        await cb.message.edit_reply_markup(reply_markup=menu_inline(uid))
+    except Exception:
+        pass
+    await cb.answer(f"Логирование моих действий: {'ВКЛ' if new_val else 'ВЫКЛ'}",
+                    show_alert=False)
+
+
+@dp.callback_query(F.data == "menu_clear")
+async def cb_clear(cb: CallbackQuery):
+    uid = cb.from_user.id
+    db.execute("DELETE FROM messages WHERE owner_id=?", (uid,))
+    db.commit()
+    await cb.message.answer("🧹 Ваша база очищена.")
+    await cb.answer()
+
+
+@dp.business_connection()
+async def on_connection(conn: BusinessConnection, bot: Bot):
+    owner_id = conn.user.id
+    user_chat_id = getattr(conn, "user_chat_id", None) or owner_id
+    upsert_conn(conn.id, owner_id, user_chat_id, conn.is_enabled)
+    try:
+        if conn.is_enabled:
+            await bot.send_message(
+                user_chat_id,
+                "✅ <b>Подключение активно</b>",
+                parse_mode="HTML",
+                reply_markup=bottom_menu()
+            )
+        else:
+            await bot.send_message(
+                user_chat_id,
+                "⚠️ <b>Подключение отключено</b>",
+                parse_mode="HTML"
+            )
+    except Exception as e:
+        print("conn notify error:", e)
+
+
+@dp.business_message()
+async def on_business_message(msg: Message, bot: Bot):
+    conn = await ensure_conn(bot, msg.business_connection_id)
+    if not conn or not conn["enabled"]:
+        return
+    owner_id = conn["owner_id"]
+    user_chat_id = conn["user_chat_id"] or owner_id
+    log_own = bool(conn["log_own"])
+
+    uid, uname = who_label(msg)
+    text = msg.text or msg.caption or ""
+
+    # 1) Reply на сообщение — скачиваем только если reply сделал сам владелец подключения
+    if msg.reply_to_message:
+        r = msg.reply_to_message
+        mtype_r, file_id_r, ext_r = detect_media(r)
+
+        if mtype_r and uid == owner_id:
+            key = (owner_id, msg.chat.id, r.message_id)
+            rec = get_msg(owner_id, msg.chat.id, r.message_id)
+            file_ok = bool(
+                rec is not None
+                and rec["file_path"]
+                and rec["file_path"] != "None"
+                and os.path.exists(rec["file_path"])
+            )
+            is_pending = (
+                rec is None
+                or not file_ok
+                or key in PENDING_VIEW_ONCE
+            )
+            print(
+                f"REPLY_CHECK: mid={r.message_id} mtype={mtype_r} "
+                f"rec={bool(rec)} file_ok={file_ok} pending={is_pending}"
+            )
+
+            if is_pending and key not in PROCESSING_VIEW:
+                PROCESSING_VIEW.add(key)
+                try:
+                    base = os.path.join(
+                        MEDIA_DIR,
+                        f"{msg.chat.id}_{r.message_id}_{mtype_r}{ext_r}"
+                    )
+                    fpath = None
+                    try:
+                        await bot.download(file_id_r, destination=base)
+                        if os.path.exists(base) and os.path.getsize(base) > 0:
+                            fpath = base
+                    except Exception as e:
+                        print("reply download error:", e)
+                    print("DOWNLOADED:", fpath)
+
+                    r_uid, r_uname = who_label(r)
+                    r_text = r.text or r.caption or ""
+
+                    if fpath:
+                        save_msg(owner_id, msg.chat.id, r.message_id, r_uid, r_uname,
+                                 r.date.isoformat() if r.date else "",
+                                 r_text, mtype_r, fpath)
+                        PENDING_VIEW_ONCE.discard(key)
+                        header = (f"👁 <i>одноразовое сообщение</i> · "
+                                  f"{user_link(r_uid, r_uname)}")
+                        body = f"<blockquote>{esc(r_text)}</blockquote>" if r_text else ""
+                        await send_log(bot, user_chat_id, header, body, fpath, mtype_r)
+                    else:
+                        save_msg(owner_id, msg.chat.id, r.message_id, r_uid, r_uname,
+                                 r.date.isoformat() if r.date else "",
+                                 r_text, mtype_r, None)
+                        PENDING_VIEW_ONCE.add(key)
+                finally:
+                    PROCESSING_VIEW.discard(key)
+
+        save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
+                 msg.date.isoformat(), text, None, None)
+        return
+
+    # 2) Обычное новое сообщение
+    mtype, file_id, ext = detect_media(msg)
+    if mtype and file_id:
+        base = os.path.join(MEDIA_DIR, f"{msg.chat.id}_{msg.message_id}_{mtype}{ext}")
+        fpath = None
+        try:
+            await bot.download(file_id, destination=base)
+            if os.path.exists(base) and os.path.getsize(base) > 0:
+                fpath = base
+        except Exception as e:
+            print("direct download error:", e)
+
+        if fpath:
+            save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
+                     msg.date.isoformat(), text, mtype, fpath)
+        else:
+            key = (owner_id, msg.chat.id, msg.message_id)
+            PENDING_VIEW_ONCE.add(key)
+            save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
+                     msg.date.isoformat(), text, mtype, None)
+            # Уведомление о view-once: не спамим владельцу, если это его собственное отправленное
+            if uid != owner_id or log_own:
+                await bot.send_message(
+                    user_chat_id,
+                    f"👁 <i>одноразовое {mtype}</i> · {user_link(uid, uname)}\n\n"
+                    f"⚠️ Не открывай его. Ответь на него reply в чате, чтобы сохранить.",
+                    parse_mode="HTML"
+                )
+    else:
+        save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
+                 msg.date.isoformat(), text, None, None)
+
+
+@dp.edited_business_message()
+async def on_edit(msg: Message, bot: Bot):
+    conn = await ensure_conn(bot, msg.business_connection_id)
+    if not conn or not conn["enabled"]:
+        return
+    owner_id = conn["owner_id"]
+    user_chat_id = conn["user_chat_id"] or owner_id
+    log_own = bool(conn["log_own"])
+
+    new_text = msg.text or msg.caption or ""
+    rec = get_msg(owner_id, msg.chat.id, msg.message_id)
+    old_text = rec["text"] if rec else "(не сохранено)"
+    uid, uname = who_label(msg)
+
+    update_text(owner_id, msg.chat.id, msg.message_id, new_text)
+
+    if not log_own and uid == owner_id:
+        return
+
+    caption = (
+        f"✏️ <i>изменил(а) сообщение</i> · {user_link(uid, uname)}\n\n"
+        f"<blockquote>{esc(old_text)}</blockquote>\n\n"
+        f"На:\n"
+        f"<blockquote>{esc(new_text)}</blockquote>"
+    )
+    await bot.send_message(user_chat_id, caption, parse_mode="HTML",
+                           reply_markup=skip_inline())
+
+
+@dp.deleted_business_messages()
+async def on_deleted(event: BusinessMessagesDeleted, bot: Bot):
+    conn = await ensure_conn(bot, event.business_connection_id)
+    if conn:
+        owner_id = conn["owner_id"]
+        user_chat_id = conn["user_chat_id"] or owner_id
+        log_own = bool(conn["log_own"])
+    else:
+        owner_id = None
+        user_chat_id = None
+        log_own = False
+        for mid in event.message_ids:
+            rec = get_msg_any(event.chat.id, mid)
+            if rec and rec["owner_id"]:
+                owner_id = rec["owner_id"]
+                user_chat_id = get_user_chat(owner_id) or owner_id
+                log_own = get_log_own(owner_id)
+                break
+        if not owner_id:
+            return
+
+    seen = set()
+    for mid in event.message_ids:
+        if mid in seen:
+            continue
+        seen.add(mid)
+
+        rec = get_msg(owner_id, event.chat.id, mid)
+        if not rec:
+            rec = get_msg_any(event.chat.id, mid)
+            if rec and rec["owner_id"] != owner_id:
+                rec = None
+        if not rec:
+            continue
+
+        uid = rec["user_id"]
+        if not log_own and uid == owner_id:
+            mark_deleted(owner_id, event.chat.id, mid)
+            continue
+        if rec["deleted"] == 1:
+            continue
+
+        header = f"🗑 <i>удалил(а) сообщение</i> · {user_link(uid, rec['username'])}"
+        body = f"<blockquote>{esc(rec['text'])}</blockquote>" if rec["text"] else ""
+        fpath = rec["file_path"]
+
+        if fpath and os.path.exists(fpath):
+            await send_log(bot, user_chat_id, header, body,
+                           fpath, rec["media_type"])
+        else:
+            await bot.send_message(user_chat_id,
+                                   f"{header}\n\n{body}".strip(),
+                                   parse_mode="HTML")
+        mark_deleted(owner_id, event.chat.id, mid)
+
+
+async def set_commands(bot: Bot):
+    from aiogram.types import BotCommand
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Запуск и инструкция"),
+        BotCommand(command="menu", description="Главное меню"),
+    ])
+
+
+async def main():
+    bot = Bot(BOT_TOKEN)
+    await set_commands(bot)
+    print("business logger bot started")
+    await dp.start_polling(
+        bot,
+        allowed_updates=[
+            "message",
+            "callback_query",
+            "business_connection",
+            "business_message",
+            "edited_business_message",
+            "deleted_business_messages",
+        ],
+    )
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
