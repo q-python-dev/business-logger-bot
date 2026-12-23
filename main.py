@@ -516,9 +516,20 @@ def bottom_menu():
 
 
 def start_inline(bot_username: str):
+    try:
+        from aiogram.types import CopyTextButton
+        copy_btn = InlineKeyboardButton(
+            text=f"Скопировать @{bot_username}",
+            copy_text=CopyTextButton(text=f"@{bot_username}")
+        )
+    except Exception as e:
+        print("CopyTextButton недоступен, fallback на callback:", e)
+        copy_btn = InlineKeyboardButton(
+            text=f"Скопировать @{bot_username}",
+            callback_data="copy_username"
+        )
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"Скопировать @{bot_username}",
-                              callback_data="copy_username")],
+        [copy_btn],
         [InlineKeyboardButton(text="Подробная инструкция",
                               callback_data="full_help")],
     ])
@@ -614,6 +625,7 @@ async def cmd_start(msg: Message, bot: Bot):
 
 @dp.callback_query(F.data == "copy_username")
 async def cb_copy_username(cb: CallbackQuery, bot: Bot):
+    # Fallback: используется только если CopyTextButton недоступен в текущей версии aiogram.
     me = await bot.get_me()
     await cb.message.answer(f"<code>@{me.username}</code>", parse_mode="HTML")
     await cb.answer("Нажми на юзернейм выше, чтобы скопировать")
