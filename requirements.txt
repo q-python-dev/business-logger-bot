@@ -1,2 +1,2 @@
-aiogram>=3.6
+aiogram>=3.15
 pillow
