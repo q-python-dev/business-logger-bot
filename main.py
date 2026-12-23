@@ -10,7 +10,7 @@ from aiogram.types import (BusinessConnection, BusinessMessagesDeleted,
                            CallbackQuery, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, KeyboardButton, Message,
                            ReplyKeyboardMarkup)
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 # ==========================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
@@ -19,11 +19,12 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 DB_PATH = "business_log.db"
 MEDIA_DIR = "media"
 CARDS_DIR = "cards"
+FONTS_DIR = "fonts"
 
 os.makedirs(MEDIA_DIR, exist_ok=True)
 os.makedirs(CARDS_DIR, exist_ok=True)
 
-PROCESSING_VIEW = set()  # (owner_id, chat_id, message_id) — защита от двойного скачивания
+PROCESSING_VIEW = set()
 
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
@@ -224,7 +225,6 @@ def stats_for_owner(owner_id):
 
 
 def detect_media(msg: Message):
-    """Возвращает тип, file_id и расширение вложения."""
     if msg.photo:
         return "photo", msg.photo[-1].file_id, ".jpg"
     if msg.video_note:
@@ -239,9 +239,6 @@ def detect_media(msg: Message):
 
 
 def had_file(rec) -> bool:
-    """Был ли у сообщения валидный file_path в момент сохранения.
-    Не проверяет, лежит ли файл на диске сейчас (после рестарта контейнера
-    media/ может очищаться, но это не значит, что сообщение — view-once)."""
     if rec is None:
         return False
     fp = rec["file_path"]
@@ -254,14 +251,11 @@ def had_file(rec) -> bool:
 
 
 async def download_message_media(bot: Bot, msg: Message, owner_id: int):
-    """Скачивает обычное вложение. Одноразовые сюда не пролезают — их ловит reply."""
     mtype, file_id, ext = detect_media(msg)
     if not mtype or not file_id:
         return mtype, None
-
     if getattr(msg, "has_protected_content", False):
         return mtype, None
-
     filename = f"{owner_id}_{msg.chat.id}_{msg.message_id}_{mtype}{ext}"
     path = os.path.join(MEDIA_DIR, filename)
     try:
@@ -287,7 +281,60 @@ def user_link(uid, name):
     return esc(name)
 
 
-# ---------- одна картинка-инструкция без шрифтов ----------
+# ---------- загрузка шрифта (ищем в fonts/, потом в системе) ----------
+
+_FONT_CACHE = {}
+
+
+def get_font(size: int, bold: bool = False):
+    key = (size, bold)
+    if key in _FONT_CACHE:
+        return _FONT_CACHE[key]
+
+    candidates = []
+    if bold:
+        candidates += [
+            os.path.join(FONTS_DIR, "DejaVuSans-Bold.ttf"),
+            os.path.join(FONTS_DIR, "DejaVuSans.ttf"),
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            r"C:\Windows\Fonts\arialbd.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]
+    else:
+        candidates += [
+            os.path.join(FONTS_DIR, "DejaVuSans.ttf"),
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]
+
+    font = None
+    for path in candidates:
+        if os.path.isfile(path) and os.path.getsize(path) > 1000:
+            try:
+                font = ImageFont.truetype(path, size=size)
+                break
+            except Exception as e:
+                print(f"font load failed {path}:", e)
+
+    if font is None:
+        try:
+            font = ImageFont.load_default()
+        except Exception:
+            font = None
+
+    _FONT_CACHE[key] = font
+    return font
+
+
+def has_ttf_font() -> bool:
+    """Есть ли нормальный шрифт с кириллицей (не bitmap-заглушка)."""
+    f = get_font(24, bold=False)
+    return f is not None and hasattr(f, "getbbox")
+
+
+# ---------- рисование инструкции ----------
 
 def _draw_digit(d: ImageDraw.ImageDraw, digit: int, cx: int, cy: int, s: int):
     w = max(4, s // 7)
@@ -306,45 +353,119 @@ def _draw_digit(d: ImageDraw.ImageDraw, digit: int, cx: int, cy: int, s: int):
         d.arc((cx - r, cy - s // 10, cx + r, cy + s // 2), 250, 90, fill="white", width=w)
 
 
-def make_instruction_card(out_path: str):
-    W, H = 900, 540
-    img = Image.new("RGB", (W, H), "white")
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle((15, 15, W - 15, H - 15), radius=28, outline="#222222", width=6)
-    rows = [(110, 1, "profile"), (270, 2, "chats"), (430, 3, "bot")]
-    for cy, num, kind in rows:
-        r = 42
-        cx = 95
-        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill="#111111")
-        _draw_digit(d, num, cx, cy, 48)
-        d.line((170, cy - 50, 170, cy + 50), fill="#E0E0E0", width=3)
-        ix = 760
-        if kind == "profile":
-            d.ellipse((ix - 18, cy - 36, ix + 18, cy), outline="#111111", width=5)
-            d.arc((ix - 34, cy - 2, ix + 34, cy + 60), 180, 360, fill="#111111", width=5)
-            d.line((ix + 32, cy - 34, ix + 60, cy - 34), fill="#111111", width=4)
-            d.line((ix + 46, cy - 48, ix + 46, cy - 20), fill="#111111", width=4)
-        elif kind == "chats":
-            d.rounded_rectangle((ix - 38, cy - 34, ix + 38, cy + 22), radius=12, outline="#111111", width=5)
-            d.line((ix - 18, cy + 22, ix - 28, cy + 42, ix + 2, cy + 22), fill="#111111", width=5)
-            for dx in (-18, 0, 18):
-                d.ellipse((ix + dx - 3, cy - 8, ix + dx + 3, cy - 2), fill="#111111")
+def _wrap(d: ImageDraw.ImageDraw, text: str, font, max_w: int) -> list[str]:
+    words = text.split()
+    lines, cur = [], ""
+    for w in words:
+        test = (cur + " " + w).strip()
+        try:
+            length = d.textlength(test, font=font)
+        except Exception:
+            length = len(test) * 12
+        if length <= max_w:
+            cur = test
         else:
-            d.rounded_rectangle((ix - 34, cy - 28, ix + 34, cy + 34), radius=12, outline="#111111", width=5)
-            d.ellipse((ix - 16, cy - 8, ix - 6, cy + 2), fill="#111111")
-            d.ellipse((ix + 6, cy - 8, ix + 16, cy + 2), fill="#111111")
-            d.line((ix, cy - 28, ix, cy - 44), fill="#111111", width=5)
-            d.ellipse((ix - 5, cy - 50, ix + 5, cy - 40), fill="#111111")
-            d.line((ix + 44, cy + 10, ix + 64, cy + 10), fill="#111111", width=4)
-            d.line((ix + 54, cy, ix + 54, cy + 20), fill="#111111", width=4)
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _draw_icon(d: ImageDraw.ImageDraw, cx: int, cy: int, kind: str):
+    if kind == "profile":
+        d.ellipse((cx - 18, cy - 36, cx + 18, cy), outline="#111111", width=5)
+        d.arc((cx - 34, cy - 2, cx + 34, cy + 60), 180, 360, fill="#111111", width=5)
+        d.line((cx + 32, cy - 34, cx + 60, cy - 34), fill="#111111", width=4)
+        d.line((cx + 46, cy - 48, cx + 46, cy - 20), fill="#111111", width=4)
+    elif kind == "chats":
+        d.rounded_rectangle((cx - 38, cy - 34, cx + 38, cy + 22), radius=12, outline="#111111", width=5)
+        d.line((cx - 18, cy + 22, cx - 28, cy + 42, cx + 2, cy + 22), fill="#111111", width=5)
+        for dx in (-18, 0, 18):
+            d.ellipse((cx + dx - 3, cy - 8, cx + dx + 3, cy - 2), fill="#111111")
+    else:
+        d.rounded_rectangle((cx - 34, cy - 28, cx + 34, cy + 34), radius=12, outline="#111111", width=5)
+        d.ellipse((cx - 16, cy - 8, cx - 6, cy + 2), fill="#111111")
+        d.ellipse((cx + 6, cy - 8, cx + 16, cy + 2), fill="#111111")
+        d.line((cx, cy - 28, cx, cy - 44), fill="#111111", width=5)
+        d.ellipse((cx - 5, cy - 50, cx + 5, cy - 40), fill="#111111")
+        d.line((cx + 44, cy + 10, cx + 64, cy + 10), fill="#111111", width=4)
+        d.line((cx + 54, cy, cx + 54, cy + 20), fill="#111111", width=4)
+
+
+def make_instruction_card(out_path: str, bot_username: str):
+    W, H = 900, 820
+    img = Image.new("RGB", (W, H), "#F2F3F5")
+    d = ImageDraw.Draw(img)
+
+    # три белые карточки
+    cards = [
+        (40, 110, "Откройте свой профиль\nи нажмите «Изм.»", "profile"),
+        (240, 110, "Прокрутите вниз\nи найдите «Автоматизация чатов»", "chats"),
+        (440, 110, f"Введите @{bot_username}\nи нажмите «Добавить»", "bot"),
+    ]
+
+    f_text = get_font(34, bold=True)
+    font_ok = has_ttf_font()
+
+    for top, h, text, kind in cards:
+        d.rounded_rectangle((30, top, W - 30, top + h), radius=22,
+                            fill="white", outline="#E5E7EB", width=2)
+        # круг с цифрой
+        cx, cy = 95, top + h // 2
+        r = 38
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill="#111111")
+        _draw_digit(d, [1, 2, 3][cards.index((top, h, text, kind))], cx, cy, 44)
+        # разделитель
+        d.line((160, top + 25, 160, top + h - 25), fill="#E5E7EB", width=3)
+        # текст
+        if font_ok:
+            lines = []
+            for part in text.split("\n"):
+                lines += _wrap(d, part, f_text, 540)
+            line_h = 42
+            total_h = len(lines) * line_h
+            y = top + (h - total_h) // 2
+            for ln in lines:
+                d.text((190, y), ln, fill="#111111", font=f_text)
+                y += line_h
+        # иконка
+        _draw_icon(d, 780, cy, kind)
+
+    # нижний блок про view-once
+    note_top = 580
+    d.rounded_rectangle((30, note_top, W - 30, H - 30), radius=22,
+                        fill="#FFF7E6", outline="#FFE4A8", width=2)
+    f_note = get_font(28, bold=True)
+    f_small = get_font(24, bold=False)
+    if font_ok:
+        d.text((60, note_top + 24), "Одноразовые фото / видео / кружки",
+               fill="#111111", font=f_note)
+        note_lines = [
+            "Не открывайте сообщение.",
+            "Нажмите «Ответить» (reply) на него и отправьте любой текст (например «.»).",
+            "Бот пришлёт файл в чат с собой.",
+        ]
+        y = note_top + 78
+        for ln in note_lines:
+            for wline in _wrap(d, ln, f_small, W - 120):
+                d.text((60, y), wline, fill="#333333", font=f_small)
+                y += 34
+    else:
+        # если шрифта нет — хоть цифры и иконки уже есть, оставим рамку
+        d.text((60, note_top + 24), ". . .", fill="#999999", font=f_small)
+
     img.save(out_path)
 
 
-def ensure_card() -> str | None:
-    p = os.path.join(CARDS_DIR, "instruction.png")
+def ensure_card(bot_username: str) -> str | None:
+    # имя версии, чтобы старый instruction.png не подхватился
+    p = os.path.join(CARDS_DIR, "instruction_v2.png")
     try:
-        if not os.path.exists(p) or os.path.getsize(p) == 0:
-            make_instruction_card(p)
+        if os.path.exists(p) and os.path.getsize(p) > 0:
+            return p
+        make_instruction_card(p, bot_username)
         if os.path.exists(p) and os.path.getsize(p) > 0:
             return p
     except Exception as e:
@@ -429,32 +550,29 @@ async def cmd_start(msg: Message, bot: Bot):
     if msg.chat.type != "private":
         return
     me = await bot.get_me()
-    card = ensure_card()
+    card = ensure_card(me.username)
 
-    steps_text = (
-        "<b>Как подключить бота:</b>\n"
-        "1. Откройте свой профиль → нажмите «Изм.»\n"
-        "2. Пролистайте вниз → «Автоматизация чатов»\n"
-        f"3. Введите <code>@{me.username}</code> и нажмите «Добавить»\n\n"
-        "Подключите бота к своему Business-аккаунту для журнала выбранных чатов.\n\n"
-        "<b>Как сохранить одноразовое (view-once):</b>\n"
-        "Не открывайте его — ответьте на него reply любым текстом, бот пришлёт файл."
+    caption = (
+        "<b>Подключите бота к аккаунту</b>, чтобы он помогал в переписке "
+        "в нужный момент.\n\n"
+        "Одноразовые: не открывайте сообщение, ответьте на него reply — "
+        "бот пришлёт файл."
     )
 
     if card:
         try:
             await msg.answer_photo(
                 FSInputFile(card),
-                caption=steps_text,
+                caption=caption,
                 parse_mode="HTML",
                 reply_markup=start_inline(me.username)
             )
         except Exception as e:
             print("send instruction photo error:", e)
-            await msg.answer(steps_text, parse_mode="HTML",
+            await msg.answer(caption, parse_mode="HTML",
                              reply_markup=start_inline(me.username))
     else:
-        await msg.answer(steps_text, parse_mode="HTML",
+        await msg.answer(caption, parse_mode="HTML",
                          reply_markup=start_inline(me.username))
 
     await msg.answer("Готово! Кнопка «Меню» всегда внизу.",
@@ -482,9 +600,7 @@ async def cb_full_help(cb: CallbackQuery):
         "<b>Как сохранить одноразовое (view-once):</b>\n"
         "Когда приходит одноразовое фото/видео/кружок, <b>не открывайте его</b> — "
         "нажмите «Ответить» (reply) на него и отправьте любой текст (например «.»). "
-        "Бот сразу пришлёт файл в этот чат.\n\n"
-        "Содержимое удалённого сообщения можно показать только если оно было записано "
-        "до удаления. Используйте журналирование открыто и заранее сообщайте собеседникам.",
+        "Бот сразу пришлёт файл в этот чат.",
         parse_mode="HTML"
     )
     await cb.answer()
@@ -624,7 +740,7 @@ async def on_business_message(msg: Message, bot: Bot):
     uid, uname = who_label(msg)
     text = msg.text or msg.caption or ""
 
-    # 1) Reply от владельца на сообщение с медиа — вытаскиваем, если это view-once
+    # 1) Reply от владельца на сообщение с медиа — вытаскиваем view-once
     if msg.reply_to_message and uid == owner_id:
         r = msg.reply_to_message
         mtype_r, file_id_r, ext_r = detect_media(r)
@@ -640,8 +756,6 @@ async def on_business_message(msg: Message, bot: Bot):
                 except Exception:
                     is_recent = True
 
-            # Пробуем, только если у этого сообщения в базе нет валидного file_path
-            # (т.е. либо view-once, либо вообще не видели), И это не обычное сохранённое медиа.
             should_try = False
             if not had_file(rec):
                 if rec is not None:
@@ -683,7 +797,6 @@ async def on_business_message(msg: Message, bot: Bot):
                 finally:
                     PROCESSING_VIEW.discard(key)
 
-        # сам reply (текст) тоже сохраняем
         rmtype, rfpath = await download_message_media(bot, msg, owner_id)
         save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
                  msg.date.isoformat() if msg.date else "",
