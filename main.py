@@ -16,7 +16,6 @@ from PIL import Image, ImageDraw, ImageFont
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 # ==========================================
 
-# На BotHost постоянная папка — /app/data. Локально/в PyCharm — текущая папка.
 _data_root = os.getenv("DATA_DIR")
 if not _data_root:
     if os.path.isdir("/app/data") and os.access("/app/data", os.W_OK):
@@ -32,7 +31,7 @@ FONTS_DIR = "fonts"
 os.makedirs(MEDIA_DIR, exist_ok=True)
 os.makedirs(CARDS_DIR, exist_ok=True)
 
-PROCESSING_VIEW = set()  # (owner_id, chat_id, message_id) — защита от двойного скачивания
+PROCESSING_VIEW = set()
 
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
@@ -304,6 +303,10 @@ def get_font(size: int, bold: bool = False):
         candidates += [
             os.path.join(FONTS_DIR, "DejaVuSans-Bold.ttf"),
             os.path.join(FONTS_DIR, "DejaVuSans.ttf"),
+            os.path.join(_data_root, "fonts", "DejaVuSans-Bold.ttf"),
+            os.path.join(_data_root, "fonts", "DejaVuSans.ttf"),
+            "DejaVuSans-Bold.ttf",
+            "DejaVuSans.ttf",
             "/app/fonts/DejaVuSans-Bold.ttf",
             "/app/fonts/DejaVuSans.ttf",
             r"C:\Windows\Fonts\segoeuib.ttf",
@@ -314,6 +317,8 @@ def get_font(size: int, bold: bool = False):
     else:
         candidates += [
             os.path.join(FONTS_DIR, "DejaVuSans.ttf"),
+            os.path.join(_data_root, "fonts", "DejaVuSans.ttf"),
+            "DejaVuSans.ttf",
             "/app/fonts/DejaVuSans.ttf",
             r"C:\Windows\Fonts\segoeui.ttf",
             r"C:\Windows\Fonts\arial.ttf",
@@ -346,8 +351,7 @@ def has_ttf_font() -> bool:
 
 # ---------- рисование инструкции ----------
 
-def _draw_digit(d: ImageDraw.ImageDraw, digit: int, cx: int, cy: int, s: int):
-    """Фолбэк-отрисовка цифр линиями, если TTF-шрифт недоступен."""
+def _draw_digit_fallback(d: ImageDraw.ImageDraw, digit: int, cx: int, cy: int, s: int):
     w = max(4, s // 7)
     if digit == 1:
         d.line((cx, cy - s // 2, cx, cy + s // 2), fill="white", width=w)
@@ -362,6 +366,15 @@ def _draw_digit(d: ImageDraw.ImageDraw, digit: int, cx: int, cy: int, s: int):
         r = s // 3
         d.arc((cx - r, cy - s // 2, cx + r, cy - s // 10), 270, 110, fill="white", width=w)
         d.arc((cx - r, cy - s // 10, cx + r, cy + s // 2), 250, 90, fill="white", width=w)
+
+
+def draw_centered_text(d: ImageDraw.ImageDraw, cx: int, cy: int, txt: str, font, fill: str):
+    bbox = d.textbbox((0, 0), txt, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    x = cx - tw / 2 - bbox[0]
+    y = cy - th / 2 - bbox[1]
+    d.text((x, y), txt, fill=fill, font=font)
 
 
 def _wrap(d: ImageDraw.ImageDraw, text: str, font, max_w: int) -> list[str]:
@@ -419,6 +432,7 @@ def make_instruction_card(out_path: str, bot_username: str):
     f_text = get_font(34, bold=True)
     f_num = get_font(46, bold=True)
     font_ok = has_ttf_font()
+    print("CARD: font_ok =", font_ok, "f_num =", f_num)
 
     for idx, (top, h, text, kind) in enumerate(cards, 1):
         d.rounded_rectangle((30, top, W - 30, top + h), radius=22,
@@ -431,12 +445,12 @@ def make_instruction_card(out_path: str, bot_username: str):
         drawn = False
         if font_ok and f_num is not None:
             try:
-                d.text((cx, cy), str(idx), fill="white", font=f_num, anchor="mm")
+                draw_centered_text(d, cx, cy, str(idx), f_num, "white")
                 drawn = True
             except Exception as e:
                 print("digit text draw error:", e)
         if not drawn:
-            _draw_digit(d, idx, cx, cy, 44)
+            _draw_digit_fallback(d, idx, cx, cy, 44)
 
         d.line((160, top + 25, 160, top + h - 25), fill="#E5E7EB", width=3)
 
@@ -478,7 +492,7 @@ def make_instruction_card(out_path: str, bot_username: str):
 
 
 def ensure_card(bot_username: str) -> str | None:
-    p = os.path.join(CARDS_DIR, "instruction_v3.png")
+    p = os.path.join(CARDS_DIR, "instruction_v4.png")
     try:
         if os.path.exists(p) and os.path.getsize(p) > 0:
             return p
@@ -757,7 +771,6 @@ async def on_business_message(msg: Message, bot: Bot):
     uid, uname = who_label(msg)
     text = msg.text or msg.caption or ""
 
-    # 1) Reply от владельца на сообщение с медиа — вытаскиваем view-once
     if msg.reply_to_message and uid == owner_id:
         r = msg.reply_to_message
         mtype_r, file_id_r, ext_r = detect_media(r)
@@ -820,7 +833,6 @@ async def on_business_message(msg: Message, bot: Bot):
                  text, rmtype, rfpath)
         return
 
-    # 2) Обычное новое сообщение
     mtype, fpath = await download_message_media(bot, msg, owner_id)
     save_msg(
         owner_id, msg.chat.id, msg.message_id, uid, uname,
