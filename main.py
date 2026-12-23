@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 # ==========================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 # ==========================================
 
 _data_root = os.getenv("DATA_DIR")
@@ -625,7 +626,6 @@ async def cmd_start(msg: Message, bot: Bot):
 
 @dp.callback_query(F.data == "copy_username")
 async def cb_copy_username(cb: CallbackQuery, bot: Bot):
-    # Fallback: используется только если CopyTextButton недоступен в текущей версии aiogram.
     me = await bot.get_me()
     await cb.message.answer(f"<code>@{me.username}</code>", parse_mode="HTML")
     await cb.answer("Нажми на юзернейм выше, чтобы скопировать")
@@ -750,11 +750,59 @@ async def cb_clear(cb: CallbackQuery):
     await cb.answer()
 
 
+@dp.message(Command("stats"))
+async def cmd_stats(msg: Message):
+    if msg.from_user.id != ADMIN_ID:
+        return
+    conns = db.execute(
+        "SELECT conn_id, owner_id, user_chat_id, enabled, log_own, created_at "
+        "FROM connections ORDER BY created_at"
+    ).fetchall()
+    active = sum(1 for c in conns if c["enabled"])
+    lines = [
+        "<b>📈 Статистика бота</b>",
+        f"Всего подключений: <b>{len(conns)}</b>",
+        f"Активных: <b>{active}</b>",
+        ""
+    ]
+    for c in conns:
+        cnt = db.execute(
+            "SELECT COUNT(*) AS c FROM messages WHERE owner_id=?",
+            (c["owner_id"],)
+        ).fetchone()["c"]
+        status = "вкл" if c["enabled"] else "выкл"
+        lines.append(
+            f"• owner <code>{c['owner_id']}</code> — {status}, "
+            f"сообщений: {cnt}, с {c['created_at']}"
+        )
+    await msg.answer("\n".join(lines), parse_mode="HTML")
+
+
+@dp.message(Command("users"))
+async def cmd_users(msg: Message):
+    if msg.from_user.id != ADMIN_ID:
+        return
+    conns = db.execute(
+        "SELECT owner_id, user_chat_id, enabled, created_at FROM connections ORDER BY created_at"
+    ).fetchall()
+    if not conns:
+        await msg.answer("Подключений пока нет.")
+        return
+    lines = ["<b>👥 Пользователи</b>"]
+    for c in conns:
+        lines.append(
+            f"• <code>{c['owner_id']}</code> (chat {c['user_chat_id']}) — "
+            f"{'вкл' if c['enabled'] else 'выкл'} с {c['created_at']}"
+        )
+    await msg.answer("\n".join(lines), parse_mode="HTML")
+
+
 @dp.business_connection()
 async def on_connection(conn: BusinessConnection, bot: Bot):
     owner_id = conn.user.id
     user_chat_id = getattr(conn, "user_chat_id", None) or owner_id
     upsert_conn(conn.id, owner_id, user_chat_id, conn.is_enabled)
+    print(f"NEW_CONNECTION: owner_id={owner_id}, conn_id={conn.id}, enabled={conn.is_enabled}")
     try:
         if conn.is_enabled:
             await bot.send_message(
@@ -972,6 +1020,8 @@ async def set_commands(bot: Bot):
     await bot.set_my_commands([
         BotCommand(command="start", description="Запуск и инструкция"),
         BotCommand(command="menu", description="Главное меню"),
+        BotCommand(command="stats", description="Статистика (админ)"),
+        BotCommand(command="users", description="Пользователи (админ)"),
     ])
 
 
