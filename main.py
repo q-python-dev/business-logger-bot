@@ -15,6 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 # ==========================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+SUPPORT_URL = "https://t.me/flygods"
 # ==========================================
 
 _data_root = os.getenv("DATA_DIR")
@@ -32,7 +33,7 @@ FONTS_DIR = "fonts"
 os.makedirs(MEDIA_DIR, exist_ok=True)
 os.makedirs(CARDS_DIR, exist_ok=True)
 
-PROCESSING_VIEW = set()  # (owner_id, chat_id, message_id)
+PROCESSING_VIEW = set()
 
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
@@ -509,6 +510,10 @@ def ensure_card(bot_username: str) -> str | None:
 
 # ---------- клавиатуры ----------
 
+def support_button() -> InlineKeyboardButton:
+    return InlineKeyboardButton(text="🆘 Поддержка", url=SUPPORT_URL)
+
+
 def bottom_menu():
     return ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text="Меню")]],
@@ -533,6 +538,7 @@ def start_inline(bot_username: str):
         [copy_btn],
         [InlineKeyboardButton(text="Подробная инструкция",
                               callback_data="full_help")],
+        [support_button()],
     ])
 
 
@@ -551,6 +557,13 @@ def menu_inline(owner_id: int):
         [InlineKeyboardButton(text=toggle_label, callback_data="toggle_log_own")],
         [InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help")],
         [InlineKeyboardButton(text="🧹 Очистить мою базу", callback_data="menu_clear")],
+        [support_button()],
+    ])
+
+
+def help_inline():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [support_button()],
     ])
 
 
@@ -601,7 +614,8 @@ async def cmd_start(msg: Message, bot: Bot):
         "<b>Подключите бота к аккаунту</b>, чтобы он помогал в переписке "
         "в нужный момент.\n\n"
         "Одноразовые: не открывайте сообщение, ответьте на него reply — "
-        "бот пришлёт файл."
+        "бот пришлёт файл.\n\n"
+        "По вопросам — @flygods"
     )
 
     if card:
@@ -645,8 +659,10 @@ async def cb_full_help(cb: CallbackQuery):
         "<b>Как сохранить одноразовое (view-once):</b>\n"
         "Когда приходит одноразовое фото/видео/кружок, <b>не открывайте его</b> — "
         "нажмите «Ответить» (reply) на него и отправьте любой текст (например «.»). "
-        "Бот сразу пришлёт файл в этот чат.",
-        parse_mode="HTML"
+        "Бот сразу пришлёт файл в этот чат.\n\n"
+        "Поддержка: @flygods",
+        parse_mode="HTML",
+        reply_markup=help_inline()
     )
     await cb.answer()
 
@@ -1016,13 +1032,29 @@ async def on_deleted(event: BusinessMessagesDeleted, bot: Bot):
 
 
 async def set_commands(bot: Bot):
-    from aiogram.types import BotCommand
-    await bot.set_my_commands([
+    from aiogram.types import (BotCommand, BotCommandScopeChat,
+                               BotCommandScopeDefault, BotCommandScopeAllPrivateChats)
+
+    public_cmds = [
         BotCommand(command="start", description="Запуск и инструкция"),
         BotCommand(command="menu", description="Главное меню"),
-        BotCommand(command="stats", description="Статистика (админ)"),
-        BotCommand(command="users", description="Пользователи (админ)"),
-    ])
+    ]
+
+    try:
+        await bot.set_my_commands(public_cmds, scope=BotCommandScopeDefault())
+        await bot.set_my_commands(public_cmds, scope=BotCommandScopeAllPrivateChats())
+    except Exception as e:
+        print("set public commands error:", e)
+
+    if ADMIN_ID:
+        admin_cmds = public_cmds + [
+            BotCommand(command="stats", description="Статистика (админ)"),
+            BotCommand(command="users", description="Пользователи (админ)"),
+        ]
+        try:
+            await bot.set_my_commands(admin_cmds, scope=BotCommandScopeChat(chat_id=ADMIN_ID))
+        except Exception as e:
+            print("set admin commands error:", e)
 
 
 async def main():
