@@ -2,7 +2,7 @@ import asyncio
 import html
 import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
@@ -22,6 +22,8 @@ CARDS_DIR = "cards"
 
 os.makedirs(MEDIA_DIR, exist_ok=True)
 os.makedirs(CARDS_DIR, exist_ok=True)
+
+PROCESSING_VIEW = set()  # (owner_id, chat_id, message_id) — защита от двойного скачивания
 
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
@@ -222,7 +224,7 @@ def stats_for_owner(owner_id):
 
 
 def detect_media(msg: Message):
-    """Возвращает тип, file_id и расширение обычного вложения."""
+    """Возвращает тип, file_id и расширение вложения."""
     if msg.photo:
         return "photo", msg.photo[-1].file_id, ".jpg"
     if msg.video_note:
@@ -236,13 +238,27 @@ def detect_media(msg: Message):
     return None, None, None
 
 
+def had_file(rec) -> bool:
+    """Был ли у сообщения валидный file_path в момент сохранения.
+    Не проверяет, лежит ли файл на диске сейчас (после рестарта контейнера
+    media/ может очищаться, но это не значит, что сообщение — view-once)."""
+    if rec is None:
+        return False
+    fp = rec["file_path"]
+    if not fp:
+        return False
+    fp = str(fp).strip()
+    if not fp or fp.lower() in ("none", "null"):
+        return False
+    return True
+
+
 async def download_message_media(bot: Bot, msg: Message, owner_id: int):
-    """Скачивает обычное вложение. Не пытается извлекать одноразовый контент."""
+    """Скачивает обычное вложение. Одноразовые сюда не пролезают — их ловит reply."""
     mtype, file_id, ext = detect_media(msg)
     if not mtype or not file_id:
         return mtype, None
 
-    # Не сохраняем сообщения, которые Telegram явно пометил как защищённые.
     if getattr(msg, "has_protected_content", False):
         return mtype, None
 
@@ -294,27 +310,14 @@ def make_instruction_card(out_path: str):
     W, H = 900, 540
     img = Image.new("RGB", (W, H), "white")
     d = ImageDraw.Draw(img)
-
-    # рамка
     d.rounded_rectangle((15, 15, W - 15, H - 15), radius=28, outline="#222222", width=6)
-
-    rows = [
-        (110, 1, "profile"),
-        (270, 2, "chats"),
-        (430, 3, "bot"),
-    ]
-
+    rows = [(110, 1, "profile"), (270, 2, "chats"), (430, 3, "bot")]
     for cy, num, kind in rows:
-        # тёмный круг с цифрой
         r = 42
         cx = 95
         d.ellipse((cx - r, cy - r, cx + r, cy + r), fill="#111111")
         _draw_digit(d, num, cx, cy, 48)
-
-        # разделительная линия
         d.line((170, cy - 50, 170, cy + 50), fill="#E0E0E0", width=3)
-
-        # иконки справа
         ix = 760
         if kind == "profile":
             d.ellipse((ix - 18, cy - 36, ix + 18, cy), outline="#111111", width=5)
@@ -334,8 +337,6 @@ def make_instruction_card(out_path: str):
             d.ellipse((ix - 5, cy - 50, ix + 5, cy - 40), fill="#111111")
             d.line((ix + 44, cy + 10, ix + 64, cy + 10), fill="#111111", width=4)
             d.line((ix + 54, cy, ix + 54, cy + 20), fill="#111111", width=4)
-
-    # стрелки между шагами слева/по центру (опционально тонкие)
     img.save(out_path)
 
 
@@ -403,7 +404,6 @@ async def send_log(bot: Bot, chat_id: int, header: str, body_html: str,
                                  parse_mode="HTML", reply_markup=kb)
             return
         if mtype == "video_note":
-            # У video note нет caption в Bot API: отправляем кружок и подпись отдельно.
             await bot.send_video_note(chat_id, FSInputFile(media_path))
             if text:
                 await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
@@ -436,9 +436,9 @@ async def cmd_start(msg: Message, bot: Bot):
         "1. Откройте свой профиль → нажмите «Изм.»\n"
         "2. Пролистайте вниз → «Автоматизация чатов»\n"
         f"3. Введите <code>@{me.username}</code> и нажмите «Добавить»\n\n"
-        "Подключите бота к своему Business-аккаунту для журнала выбранных чатов. "
-        "Используйте журналирование открыто и заранее уведомляйте собеседников. "
-        "Одноразовые фото и видео бот не сохраняет."
+        "Подключите бота к своему Business-аккаунту для журнала выбранных чатов.\n\n"
+        "<b>Как сохранить одноразовое (view-once):</b>\n"
+        "Не открывайте его — ответьте на него reply любым текстом, бот пришлёт файл."
     )
 
     if card:
@@ -478,10 +478,13 @@ async def cb_full_help(cb: CallbackQuery):
         "4. Выберите «Все личные чаты, кроме…».\n\n"
         "<b>Что попадает в журнал:</b>\n"
         "Обычные текстовые сообщения, фото, видео и видеосообщения из выбранных чатов, "
-        "а также доступные Telegram события редактирования и удаления.\n"
+        "а также события редактирования и удаления.\n\n"
+        "<b>Как сохранить одноразовое (view-once):</b>\n"
+        "Когда приходит одноразовое фото/видео/кружок, <b>не открывайте его</b> — "
+        "нажмите «Ответить» (reply) на него и отправьте любой текст (например «.»). "
+        "Бот сразу пришлёт файл в этот чат.\n\n"
         "Содержимое удалённого сообщения можно показать только если оно было записано "
-        "до удаления. Одноразовые медиа не сохраняются. Используйте журналирование "
-        "открыто и заранее сообщайте собеседникам.",
+        "до удаления. Используйте журналирование открыто и заранее сообщайте собеседникам.",
         parse_mode="HTML"
     )
     await cb.answer()
@@ -617,11 +620,77 @@ async def on_business_message(msg: Message, bot: Bot):
 
     owner_id = conn["owner_id"]
     user_chat_id = conn["user_chat_id"] or owner_id
+    log_own = bool(conn["log_own"])
     uid, uname = who_label(msg)
     text = msg.text or msg.caption or ""
 
-    # Сохраняем именно текущее обычное сообщение. Reply не меняет тип вложения:
-    # ответ с фото/видео также будет обработан как медиа.
+    # 1) Reply от владельца на сообщение с медиа — вытаскиваем, если это view-once
+    if msg.reply_to_message and uid == owner_id:
+        r = msg.reply_to_message
+        mtype_r, file_id_r, ext_r = detect_media(r)
+
+        if mtype_r and file_id_r:
+            key = (owner_id, msg.chat.id, r.message_id)
+            rec = get_msg(owner_id, msg.chat.id, r.message_id)
+
+            is_recent = True
+            if r.date:
+                try:
+                    is_recent = (datetime.now() - r.date.replace(tzinfo=None)) < timedelta(hours=6)
+                except Exception:
+                    is_recent = True
+
+            # Пробуем, только если у этого сообщения в базе нет валидного file_path
+            # (т.е. либо view-once, либо вообще не видели), И это не обычное сохранённое медиа.
+            should_try = False
+            if not had_file(rec):
+                if rec is not None:
+                    should_try = True
+                elif is_recent:
+                    should_try = True
+
+            if should_try and key not in PROCESSING_VIEW:
+                PROCESSING_VIEW.add(key)
+                try:
+                    filename = f"{owner_id}_{msg.chat.id}_{r.message_id}_{mtype_r}{ext_r}"
+                    path = os.path.join(MEDIA_DIR, filename)
+                    fpath = None
+                    try:
+                        await bot.download(file_id_r, destination=path)
+                        if os.path.isfile(path) and os.path.getsize(path) > 0:
+                            fpath = path
+                    except Exception as exc:
+                        print("reply download error:", exc)
+
+                    r_uid, r_uname = who_label(r)
+                    r_text = r.text or r.caption or ""
+
+                    if fpath:
+                        save_msg(owner_id, msg.chat.id, r.message_id, r_uid, r_uname,
+                                 r.date.isoformat() if r.date else "",
+                                 r_text, mtype_r, fpath)
+                        header = (f"👁 <i>одноразовое сообщение</i> · "
+                                  f"{user_link(r_uid, r_uname)}")
+                        body = f"<blockquote>{esc(r_text)}</blockquote>" if r_text else ""
+                        await send_log(bot, user_chat_id, header, body, fpath, mtype_r)
+                    else:
+                        await bot.send_message(
+                            user_chat_id,
+                            f"⚠️ Не удалось скачать {mtype_r} из reply #{r.message_id} "
+                            f"(возможно, уже открыто).",
+                            parse_mode="HTML"
+                        )
+                finally:
+                    PROCESSING_VIEW.discard(key)
+
+        # сам reply (текст) тоже сохраняем
+        rmtype, rfpath = await download_message_media(bot, msg, owner_id)
+        save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
+                 msg.date.isoformat() if msg.date else "",
+                 text, rmtype, rfpath)
+        return
+
+    # 2) Обычное новое сообщение
     mtype, fpath = await download_message_media(bot, msg, owner_id)
     save_msg(
         owner_id, msg.chat.id, msg.message_id, uid, uname,
@@ -631,13 +700,18 @@ async def on_business_message(msg: Message, bot: Bot):
 
     if mtype and not fpath:
         if getattr(msg, "has_protected_content", False):
-            notice = "ℹ️ Telegram пометил вложение как защищённое; оно не сохранено."
-        else:
-            notice = (
-                "⚠️ Не удалось скачать вложение. Проверьте доступность файла "
-                "и ограничения Telegram Bot API."
+            await bot.send_message(
+                user_chat_id,
+                "ℹ️ Telegram пометил вложение как защищённое; оно не сохранено.\n"
+                "Можно попробовать reply — иногда это помогает."
             )
-        await bot.send_message(user_chat_id, notice)
+        elif uid != owner_id or log_own:
+            await bot.send_message(
+                user_chat_id,
+                f"👁 <i>вероятно одноразовое {mtype}</i> · {user_link(uid, uname)}\n\n"
+                f"⚠️ Не открывай его. Ответь на него reply в чате, чтобы сохранить.",
+                parse_mode="HTML"
+            )
 
 
 @dp.edited_business_message()
@@ -648,13 +722,20 @@ async def on_edit(msg: Message, bot: Bot):
     owner_id = conn["owner_id"]
     user_chat_id = conn["user_chat_id"] or owner_id
     log_own = bool(conn["log_own"])
+    uid, uname = who_label(msg)
 
     new_text = msg.text or msg.caption or ""
     rec = get_msg(owner_id, msg.chat.id, msg.message_id)
-    old_text = rec["text"] if rec and rec["text"] else "(текст до правки не сохранён)"
-    uid, uname = who_label(msg)
 
-    # Если пришло отредактированное медиа, обновляем и локальную копию обычного файла.
+    if rec is None:
+        old_text = "(сообщение до правки не сохранено)"
+    elif rec["text"]:
+        old_text = rec["text"]
+    elif rec["media_type"]:
+        old_text = f"(без подписи, {rec['media_type']})"
+    else:
+        old_text = "(без текста)"
+
     mtype, fpath = await download_message_media(bot, msg, owner_id)
     save_msg(
         owner_id, msg.chat.id, msg.message_id, uid, uname,
