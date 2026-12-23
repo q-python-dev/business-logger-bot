@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 import html
 import os
 import sqlite3
@@ -10,7 +10,7 @@ from aiogram.types import (BusinessConnection, BusinessMessagesDeleted,
                            CallbackQuery, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, KeyboardButton, Message,
                            ReplyKeyboardMarkup)
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 # ==========================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
@@ -24,7 +24,7 @@ os.makedirs(MEDIA_DIR, exist_ok=True)
 os.makedirs(CARDS_DIR, exist_ok=True)
 
 PENDING_VIEW_ONCE = set()   # (owner_id, chat_id, message_id)
-PROCESSING_VIEW = set()     # защита от параллельного скачивания
+PROCESSING_VIEW = set()
 
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
@@ -67,7 +67,6 @@ def migrate_db():
 
     sql = row["sql"] if isinstance(row, sqlite3.Row) else row[0]
     if "PRIMARY KEY (owner_id, chat_id, message_id)" not in sql:
-        print("Migrating messages table to composite PK (owner_id, chat_id, message_id)...")
         db.execute("ALTER TABLE messages RENAME TO messages_old")
         db.execute("""
         CREATE TABLE messages (
@@ -253,77 +252,87 @@ def user_link(uid, name):
     return esc(name)
 
 
-def get_font(size, bold=False):
-    paths = [
-        r"C:\Windows\Fonts\segoeuib.ttf" if bold else r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arialbd.ttf" if bold else r"C:\Windows\Fonts\arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold
-        else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    ]
-    for p in paths:
-        if os.path.exists(p):
-            try:
-                return ImageFont.truetype(p, size)
-            except Exception:
-                pass
-    return ImageFont.load_default()
+# ---------- одна картинка-инструкция без шрифтов ----------
+
+def _draw_digit(d: ImageDraw.ImageDraw, digit: int, cx: int, cy: int, s: int):
+    w = max(4, s // 7)
+    if digit == 1:
+        d.line((cx, cy - s // 2, cx, cy + s // 2), fill="white", width=w)
+        d.line((cx - s // 4, cy - s // 3, cx, cy - s // 2), fill="white", width=w)
+        d.line((cx - s // 3, cy + s // 2, cx + s // 3, cy + s // 2), fill="white", width=w)
+    elif digit == 2:
+        r = s // 3
+        d.arc((cx - r, cy - s // 2, cx + r, cy - s // 2 + 2 * r), 180, 0, fill="white", width=w)
+        d.line((cx + r, cy - s // 6, cx - s // 3, cy + s // 2), fill="white", width=w)
+        d.line((cx - s // 3, cy + s // 2, cx + s // 3, cy + s // 2), fill="white", width=w)
+    elif digit == 3:
+        r = s // 3
+        d.arc((cx - r, cy - s // 2, cx + r, cy - s // 10), 270, 110, fill="white", width=w)
+        d.arc((cx - r, cy - s // 10, cx + r, cy + s // 2), 250, 90, fill="white", width=w)
 
 
-def wrap_text(draw, text, font, max_width):
-    words = text.split()
-    lines, cur = [], ""
-    for w in words:
-        test = (cur + " " + w).strip()
-        if draw.textlength(test, font=font) <= max_width:
-            cur = test
-        else:
-            if cur:
-                lines.append(cur)
-            cur = w
-    if cur:
-        lines.append(cur)
-    return lines
-
-
-def make_card(num: int, text: str, out_path: str):
-    W, H = 900, 300
+def make_instruction_card(out_path: str):
+    W, H = 900, 540
     img = Image.new("RGB", (W, H), "white")
     d = ImageDraw.Draw(img)
 
-    d.ellipse((40, 100, 140, 200), fill="#111111")
-    f_num = get_font(56, bold=True)
-    d.text((90, 150), str(num), fill="white", font=f_num, anchor="mm")
+    # рамка
+    d.rounded_rectangle((15, 15, W - 15, H - 15), radius=28, outline="#222222", width=6)
 
-    f_txt = get_font(38, bold=True)
-    lines = wrap_text(d, text, f_txt, 560)
-    total_h = len(lines) * 48
-    y = (H - total_h) // 2
-    for line in lines:
-        d.text((180, y), line, fill="#111111", font=f_txt)
-        y += 48
+    rows = [
+        (110, 1, "profile"),
+        (270, 2, "chats"),
+        (430, 3, "bot"),
+    ]
 
-    d.line((760, 40, 760, 260), fill="#E0E0E0", width=3)
-    d.rounded_rectangle((800, 110, 860, 190), radius=12, outline="#111111", width=5)
-    d.line((815, 150, 845, 150), fill="#111111", width=5)
-    d.line((830, 135, 830, 165), fill="#111111", width=5)
+    for cy, num, kind in rows:
+        # тёмный круг с цифрой
+        r = 42
+        cx = 95
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill="#111111")
+        _draw_digit(d, num, cx, cy, 48)
 
+        # разделительная линия
+        d.line((170, cy - 50, 170, cy + 50), fill="#E0E0E0", width=3)
+
+        # иконки справа
+        ix = 760
+        if kind == "profile":
+            d.ellipse((ix - 18, cy - 36, ix + 18, cy), outline="#111111", width=5)
+            d.arc((ix - 34, cy - 2, ix + 34, cy + 60), 180, 360, fill="#111111", width=5)
+            d.line((ix + 32, cy - 34, ix + 60, cy - 34), fill="#111111", width=4)
+            d.line((ix + 46, cy - 48, ix + 46, cy - 20), fill="#111111", width=4)
+        elif kind == "chats":
+            d.rounded_rectangle((ix - 38, cy - 34, ix + 38, cy + 22), radius=12, outline="#111111", width=5)
+            d.line((ix - 18, cy + 22, ix - 28, cy + 42, ix + 2, cy + 22), fill="#111111", width=5)
+            for dx in (-18, 0, 18):
+                d.ellipse((ix + dx - 3, cy - 8, ix + dx + 3, cy - 2), fill="#111111")
+        else:
+            d.rounded_rectangle((ix - 34, cy - 28, ix + 34, cy + 34), radius=12, outline="#111111", width=5)
+            d.ellipse((ix - 16, cy - 8, ix - 6, cy + 2), fill="#111111")
+            d.ellipse((ix + 6, cy - 8, ix + 16, cy + 2), fill="#111111")
+            d.line((ix, cy - 28, ix, cy - 44), fill="#111111", width=5)
+            d.ellipse((ix - 5, cy - 50, ix + 5, cy - 40), fill="#111111")
+            d.line((ix + 44, cy + 10, ix + 64, cy + 10), fill="#111111", width=4)
+            d.line((ix + 54, cy, ix + 54, cy + 20), fill="#111111", width=4)
+
+    # стрелки между шагами слева/по центру (опционально тонкие)
     img.save(out_path)
 
 
-def ensure_cards(bot_username: str):
-    steps = [
-        ("Откройте свой профиль,\nнажмите «Изм.»", "card1.png"),
-        ("Прокрутите вниз\nи найдите\n«Автоматизация чатов»", "card2.png"),
-        (f"Введите @{bot_username}\nи нажмите «Добавить»", "card3.png"),
-    ]
-    paths = []
-    for i, (txt, fname) in enumerate(steps, 1):
-        p = os.path.join(CARDS_DIR, fname)
-        if not os.path.exists(p):
-            make_card(i, txt, p)
-        paths.append(p)
-    return paths
+def ensure_card() -> str | None:
+    p = os.path.join(CARDS_DIR, "instruction.png")
+    try:
+        if not os.path.exists(p) or os.path.getsize(p) == 0:
+            make_instruction_card(p)
+        if os.path.exists(p) and os.path.getsize(p) > 0:
+            return p
+    except Exception as e:
+        print("card generation error:", e)
+    return None
 
+
+# ---------- клавиатуры ----------
 
 def bottom_menu():
     return ReplyKeyboardMarkup(
@@ -400,15 +409,32 @@ async def cmd_start(msg: Message, bot: Bot):
     if msg.chat.type != "private":
         return
     me = await bot.get_me()
-    cards = ensure_cards(me.username)
+    card = ensure_card()
 
-    for p in cards:
-        await msg.answer_photo(FSInputFile(p))
-
-    await msg.answer(
-        "Подключите бота к аккаунту, чтобы он мог помочь вам в переписке в нужный момент.",
-        reply_markup=start_inline(me.username)
+    steps_text = (
+        "<b>Как подключить бота:</b>\n"
+        "1. Откройте свой профиль → нажмите «Изм.»\n"
+        "2. Пролистайте вниз → «Автоматизация чатов»\n"
+        f"3. Введите <code>@{me.username}</code> и нажмите «Добавить»\n\n"
+        "Подключите бота к аккаунту, чтобы он мог помочь вам в переписке в нужный момент."
     )
+
+    if card:
+        try:
+            await msg.answer_photo(
+                FSInputFile(card),
+                caption=steps_text,
+                parse_mode="HTML",
+                reply_markup=start_inline(me.username)
+            )
+        except Exception as e:
+            print("send instruction photo error:", e)
+            await msg.answer(steps_text, parse_mode="HTML",
+                             reply_markup=start_inline(me.username))
+    else:
+        await msg.answer(steps_text, parse_mode="HTML",
+                         reply_markup=start_inline(me.username))
+
     await msg.answer("Готово! Кнопка «Меню» всегда внизу.",
                      reply_markup=bottom_menu())
 
@@ -560,7 +586,7 @@ async def on_business_message(msg: Message, bot: Bot):
     uid, uname = who_label(msg)
     text = msg.text or msg.caption or ""
 
-    # 1) Reply на сообщение — скачиваем только если reply сделал сам владелец подключения
+    # 1) Reply — сохраняем ТОЛЬКО view-once (pending), обычные медиа игнорируем
     if msg.reply_to_message:
         r = msg.reply_to_message
         mtype_r, file_id_r, ext_r = detect_media(r)
@@ -568,20 +594,11 @@ async def on_business_message(msg: Message, bot: Bot):
         if mtype_r and uid == owner_id:
             key = (owner_id, msg.chat.id, r.message_id)
             rec = get_msg(owner_id, msg.chat.id, r.message_id)
-            file_ok = bool(
-                rec is not None
-                and rec["file_path"]
-                and rec["file_path"] != "None"
-                and os.path.exists(rec["file_path"])
-            )
+
+            # pending ТОЛЬКО если это помеченный view-once или в базе нет file_path
             is_pending = (
-                rec is None
-                or not file_ok
-                or key in PENDING_VIEW_ONCE
-            )
-            print(
-                f"REPLY_CHECK: mid={r.message_id} mtype={mtype_r} "
-                f"rec={bool(rec)} file_ok={file_ok} pending={is_pending}"
+                key in PENDING_VIEW_ONCE
+                or (rec is not None and not rec["file_path"])
             )
 
             if is_pending and key not in PROCESSING_VIEW:
@@ -598,7 +615,6 @@ async def on_business_message(msg: Message, bot: Bot):
                             fpath = base
                     except Exception as e:
                         print("reply download error:", e)
-                    print("DOWNLOADED:", fpath)
 
                     r_uid, r_uname = who_label(r)
                     r_text = r.text or r.caption or ""
@@ -644,7 +660,6 @@ async def on_business_message(msg: Message, bot: Bot):
             PENDING_VIEW_ONCE.add(key)
             save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
                      msg.date.isoformat(), text, mtype, None)
-            # Уведомление о view-once: не спамим владельцу, если это его собственное отправленное
             if uid != owner_id or log_own:
                 await bot.send_message(
                     user_chat_id,
