@@ -23,9 +23,6 @@ CARDS_DIR = "cards"
 os.makedirs(MEDIA_DIR, exist_ok=True)
 os.makedirs(CARDS_DIR, exist_ok=True)
 
-PENDING_VIEW_ONCE = set()   # (owner_id, chat_id, message_id)
-PROCESSING_VIEW = set()
-
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.execute("PRAGMA journal_mode=WAL")
@@ -225,6 +222,7 @@ def stats_for_owner(owner_id):
 
 
 def detect_media(msg: Message):
+    """Возвращает тип, file_id и расширение обычного вложения."""
     if msg.photo:
         return "photo", msg.photo[-1].file_id, ".jpg"
     if msg.video_note:
@@ -232,10 +230,31 @@ def detect_media(msg: Message):
     if msg.video:
         return "video", msg.video.file_id, ".mp4"
     if msg.animation:
-        return "gif", msg.animation.file_id, ".mp4"
+        return "animation", msg.animation.file_id, ".mp4"
     if msg.document:
         return "document", msg.document.file_id, ".bin"
     return None, None, None
+
+
+async def download_message_media(bot: Bot, msg: Message, owner_id: int):
+    """Скачивает обычное вложение. Не пытается извлекать одноразовый контент."""
+    mtype, file_id, ext = detect_media(msg)
+    if not mtype or not file_id:
+        return mtype, None
+
+    # Не сохраняем сообщения, которые Telegram явно пометил как защищённые.
+    if getattr(msg, "has_protected_content", False):
+        return mtype, None
+
+    filename = f"{owner_id}_{msg.chat.id}_{msg.message_id}_{mtype}{ext}"
+    path = os.path.join(MEDIA_DIR, filename)
+    try:
+        await bot.download(file_id, destination=path)
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            return mtype, path
+    except Exception as exc:
+        print(f"media download failed ({msg.chat.id}/{msg.message_id}):", exc)
+    return mtype, None
 
 
 def who_label(msg: Message):
@@ -384,17 +403,18 @@ async def send_log(bot: Bot, chat_id: int, header: str, body_html: str,
                                  parse_mode="HTML", reply_markup=kb)
             return
         if mtype == "video_note":
-            try:
-                await bot.send_video(chat_id, FSInputFile(media_path), caption=cap,
-                                     parse_mode="HTML", reply_markup=kb)
-            except Exception as e:
-                print("send_video for video_note failed, fallback:", e)
-                await bot.send_video_note(chat_id, FSInputFile(media_path))
+            # У video note нет caption в Bot API: отправляем кружок и подпись отдельно.
+            await bot.send_video_note(chat_id, FSInputFile(media_path))
+            if text:
                 await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
             return
-        if mtype in ("video", "gif"):
+        if mtype == "video":
             await bot.send_video(chat_id, FSInputFile(media_path), caption=cap,
                                  parse_mode="HTML", reply_markup=kb)
+            return
+        if mtype == "animation":
+            await bot.send_animation(chat_id, FSInputFile(media_path), caption=cap,
+                                     parse_mode="HTML", reply_markup=kb)
             return
         if mtype == "document":
             await bot.send_document(chat_id, FSInputFile(media_path), caption=cap,
@@ -416,7 +436,9 @@ async def cmd_start(msg: Message, bot: Bot):
         "1. Откройте свой профиль → нажмите «Изм.»\n"
         "2. Пролистайте вниз → «Автоматизация чатов»\n"
         f"3. Введите <code>@{me.username}</code> и нажмите «Добавить»\n\n"
-        "Подключите бота к аккаунту, чтобы он мог помочь вам в переписке в нужный момент."
+        "Подключите бота к своему Business-аккаунту для журнала выбранных чатов. "
+        "Используйте журналирование открыто и заранее уведомляйте собеседников. "
+        "Одноразовые фото и видео бот не сохраняет."
     )
 
     if card:
@@ -454,10 +476,12 @@ async def cb_full_help(cb: CallbackQuery):
         "2. Пролистайте вниз до «Автоматизация чатов».\n"
         "3. Введите юзернейм бота и нажмите «Добавить».\n"
         "4. Выберите «Все личные чаты, кроме…».\n\n"
-        "<b>Как сохранять одноразовые (view-once):</b>\n"
-        "Когда приходит одноразовое фото/видео/кружок, <b>не открывайте его</b> — "
-        "нажмите «Ответить» (reply) на это сообщение и отправьте любой текст "
-        "(например «.»). Бот сразу пришлёт файл сюда.",
+        "<b>Что попадает в журнал:</b>\n"
+        "Обычные текстовые сообщения, фото, видео и видеосообщения из выбранных чатов, "
+        "а также доступные Telegram события редактирования и удаления.\n"
+        "Содержимое удалённого сообщения можно показать только если оно было записано "
+        "до удаления. Одноразовые медиа не сохраняются. Используйте журналирование "
+        "открыто и заранее сообщайте собеседникам.",
         parse_mode="HTML"
     )
     await cb.answer()
@@ -545,9 +569,20 @@ async def cb_toggle_log_own(cb: CallbackQuery):
 @dp.callback_query(F.data == "menu_clear")
 async def cb_clear(cb: CallbackQuery):
     uid = cb.from_user.id
+    rows = db.execute(
+        "SELECT file_path FROM messages WHERE owner_id=? AND file_path IS NOT NULL",
+        (uid,)
+    ).fetchall()
+    for row in rows:
+        path = row["file_path"]
+        if path and os.path.isfile(path):
+            try:
+                os.remove(path)
+            except OSError as exc:
+                print("media cleanup error:", exc)
     db.execute("DELETE FROM messages WHERE owner_id=?", (uid,))
     db.commit()
-    await cb.message.answer("🧹 Ваша база очищена.")
+    await cb.message.answer("🧹 База и сохранённые медиафайлы очищены.")
     await cb.answer()
 
 
@@ -579,97 +614,30 @@ async def on_business_message(msg: Message, bot: Bot):
     conn = await ensure_conn(bot, msg.business_connection_id)
     if not conn or not conn["enabled"]:
         return
+
     owner_id = conn["owner_id"]
     user_chat_id = conn["user_chat_id"] or owner_id
-    log_own = bool(conn["log_own"])
-
     uid, uname = who_label(msg)
     text = msg.text or msg.caption or ""
 
-    # 1) Reply — сохраняем ТОЛЬКО view-once (pending), обычные медиа игнорируем
-    if msg.reply_to_message:
-        r = msg.reply_to_message
-        mtype_r, file_id_r, ext_r = detect_media(r)
+    # Сохраняем именно текущее обычное сообщение. Reply не меняет тип вложения:
+    # ответ с фото/видео также будет обработан как медиа.
+    mtype, fpath = await download_message_media(bot, msg, owner_id)
+    save_msg(
+        owner_id, msg.chat.id, msg.message_id, uid, uname,
+        msg.date.isoformat() if msg.date else "",
+        text, mtype, fpath
+    )
 
-        if mtype_r and uid == owner_id:
-            key = (owner_id, msg.chat.id, r.message_id)
-            rec = get_msg(owner_id, msg.chat.id, r.message_id)
-
-            # pending ТОЛЬКО если это помеченный view-once или в базе нет file_path
-            is_pending = (
-                key in PENDING_VIEW_ONCE
-                or (rec is not None and not rec["file_path"])
-            )
-
-            if is_pending and key not in PROCESSING_VIEW:
-                PROCESSING_VIEW.add(key)
-                try:
-                    base = os.path.join(
-                        MEDIA_DIR,
-                        f"{msg.chat.id}_{r.message_id}_{mtype_r}{ext_r}"
-                    )
-                    fpath = None
-                    try:
-                        await bot.download(file_id_r, destination=base)
-                        if os.path.exists(base) and os.path.getsize(base) > 0:
-                            fpath = base
-                    except Exception as e:
-                        print("reply download error:", e)
-
-                    r_uid, r_uname = who_label(r)
-                    r_text = r.text or r.caption or ""
-
-                    if fpath:
-                        save_msg(owner_id, msg.chat.id, r.message_id, r_uid, r_uname,
-                                 r.date.isoformat() if r.date else "",
-                                 r_text, mtype_r, fpath)
-                        PENDING_VIEW_ONCE.discard(key)
-                        header = (f"👁 <i>одноразовое сообщение</i> · "
-                                  f"{user_link(r_uid, r_uname)}")
-                        body = f"<blockquote>{esc(r_text)}</blockquote>" if r_text else ""
-                        await send_log(bot, user_chat_id, header, body, fpath, mtype_r)
-                    else:
-                        save_msg(owner_id, msg.chat.id, r.message_id, r_uid, r_uname,
-                                 r.date.isoformat() if r.date else "",
-                                 r_text, mtype_r, None)
-                        PENDING_VIEW_ONCE.add(key)
-                finally:
-                    PROCESSING_VIEW.discard(key)
-
-        save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
-                 msg.date.isoformat(), text, None, None)
-        return
-
-    # 2) Обычное новое сообщение
-    mtype, file_id, ext = detect_media(msg)
-    if mtype and file_id:
-        base = os.path.join(MEDIA_DIR, f"{msg.chat.id}_{msg.message_id}_{mtype}{ext}")
-        fpath = None
-        try:
-            await bot.download(file_id, destination=base)
-            if os.path.exists(base) and os.path.getsize(base) > 0:
-                fpath = base
-        except Exception as e:
-            print("direct download error:", e)
-
-        if fpath:
-            save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
-                     msg.date.isoformat(), text, mtype, fpath)
+    if mtype and not fpath:
+        if getattr(msg, "has_protected_content", False):
+            notice = "ℹ️ Telegram пометил вложение как защищённое; оно не сохранено."
         else:
-            key = (owner_id, msg.chat.id, msg.message_id)
-            PENDING_VIEW_ONCE.add(key)
-            save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
-                     msg.date.isoformat(), text, mtype, None)
-            if uid != owner_id or log_own:
-                await bot.send_message(
-                    user_chat_id,
-                    f"👁 <i>одноразовое {mtype}</i> · {user_link(uid, uname)}\n\n"
-                    f"⚠️ Не открывай его. Ответь на него reply в чате, чтобы сохранить.",
-                    parse_mode="HTML"
-                )
-    else:
-        save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
-                 msg.date.isoformat(), text, None, None)
+            notice = (
+                "⚠️ Не удалось скачать вложение. Проверьте доступность файла "
+                "и ограничения Telegram Bot API."
+            )
+        await bot.send_message(user_chat_id, notice)
 
 
 @dp.edited_business_message()
@@ -683,22 +651,27 @@ async def on_edit(msg: Message, bot: Bot):
 
     new_text = msg.text or msg.caption or ""
     rec = get_msg(owner_id, msg.chat.id, msg.message_id)
-    old_text = rec["text"] if rec else "(не сохранено)"
+    old_text = rec["text"] if rec and rec["text"] else "(текст до правки не сохранён)"
     uid, uname = who_label(msg)
 
-    update_text(owner_id, msg.chat.id, msg.message_id, new_text)
+    # Если пришло отредактированное медиа, обновляем и локальную копию обычного файла.
+    mtype, fpath = await download_message_media(bot, msg, owner_id)
+    save_msg(
+        owner_id, msg.chat.id, msg.message_id, uid, uname,
+        msg.date.isoformat() if msg.date else "",
+        new_text, mtype, fpath
+    )
 
     if not log_own and uid == owner_id:
         return
 
-    caption = (
-        f"✏️ <i>изменил(а) сообщение</i> · {user_link(uid, uname)}\n\n"
+    body = (
         f"<blockquote>{esc(old_text)}</blockquote>\n\n"
         f"На:\n"
         f"<blockquote>{esc(new_text)}</blockquote>"
     )
-    await bot.send_message(user_chat_id, caption, parse_mode="HTML",
-                           reply_markup=skip_inline())
+    header = f"✏️ <i>изменил(а) сообщение</i> · {user_link(uid, uname)}"
+    await send_log(bot, user_chat_id, header, body, fpath, mtype, with_skip=True)
 
 
 @dp.deleted_business_messages()
@@ -766,6 +739,8 @@ async def set_commands(bot: Bot):
 
 
 async def main():
+    if not BOT_TOKEN:
+        raise RuntimeError("Не задан BOT_TOKEN. Установите переменную окружения BOT_TOKEN.")
     bot = Bot(BOT_TOKEN)
     await set_commands(bot)
     print("business logger bot started")
