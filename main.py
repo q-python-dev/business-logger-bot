@@ -16,15 +16,23 @@ from PIL import Image, ImageDraw, ImageFont
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 # ==========================================
 
-DB_PATH = "business_log.db"
-MEDIA_DIR = "media"
-CARDS_DIR = "cards"
+# На BotHost постоянная папка — /app/data. Локально/в PyCharm — текущая папка.
+_data_root = os.getenv("DATA_DIR")
+if not _data_root:
+    if os.path.isdir("/app/data") and os.access("/app/data", os.W_OK):
+        _data_root = "/app/data"
+    else:
+        _data_root = "."
+
+DB_PATH = os.path.join(_data_root, "business_log.db")
+MEDIA_DIR = os.path.join(_data_root, "media")
+CARDS_DIR = os.path.join(_data_root, "cards")
 FONTS_DIR = "fonts"
 
 os.makedirs(MEDIA_DIR, exist_ok=True)
 os.makedirs(CARDS_DIR, exist_ok=True)
 
-PROCESSING_VIEW = set()
+PROCESSING_VIEW = set()  # (owner_id, chat_id, message_id) — защита от двойного скачивания
 
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
@@ -281,7 +289,7 @@ def user_link(uid, name):
     return esc(name)
 
 
-# ---------- загрузка шрифта (ищем в fonts/, потом в системе) ----------
+# ---------- загрузка шрифта ----------
 
 _FONT_CACHE = {}
 
@@ -296,6 +304,8 @@ def get_font(size: int, bold: bool = False):
         candidates += [
             os.path.join(FONTS_DIR, "DejaVuSans-Bold.ttf"),
             os.path.join(FONTS_DIR, "DejaVuSans.ttf"),
+            "/app/fonts/DejaVuSans-Bold.ttf",
+            "/app/fonts/DejaVuSans.ttf",
             r"C:\Windows\Fonts\segoeuib.ttf",
             r"C:\Windows\Fonts\arialbd.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -304,6 +314,7 @@ def get_font(size: int, bold: bool = False):
     else:
         candidates += [
             os.path.join(FONTS_DIR, "DejaVuSans.ttf"),
+            "/app/fonts/DejaVuSans.ttf",
             r"C:\Windows\Fonts\segoeui.ttf",
             r"C:\Windows\Fonts\arial.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -329,7 +340,6 @@ def get_font(size: int, bold: bool = False):
 
 
 def has_ttf_font() -> bool:
-    """Есть ли нормальный шрифт с кириллицей (не bitmap-заглушка)."""
     f = get_font(24, bold=False)
     return f is not None and hasattr(f, "getbbox")
 
@@ -337,6 +347,7 @@ def has_ttf_font() -> bool:
 # ---------- рисование инструкции ----------
 
 def _draw_digit(d: ImageDraw.ImageDraw, digit: int, cx: int, cy: int, s: int):
+    """Фолбэк-отрисовка цифр линиями, если TTF-шрифт недоступен."""
     w = max(4, s // 7)
     if digit == 1:
         d.line((cx, cy - s // 2, cx, cy + s // 2), fill="white", width=w)
@@ -399,7 +410,6 @@ def make_instruction_card(out_path: str, bot_username: str):
     img = Image.new("RGB", (W, H), "#F2F3F5")
     d = ImageDraw.Draw(img)
 
-    # три белые карточки
     cards = [
         (40, 110, "Откройте свой профиль\nи нажмите «Изм.»", "profile"),
         (240, 110, "Прокрутите вниз\nи найдите «Автоматизация чатов»", "chats"),
@@ -407,19 +417,29 @@ def make_instruction_card(out_path: str, bot_username: str):
     ]
 
     f_text = get_font(34, bold=True)
+    f_num = get_font(46, bold=True)
     font_ok = has_ttf_font()
 
-    for top, h, text, kind in cards:
+    for idx, (top, h, text, kind) in enumerate(cards, 1):
         d.rounded_rectangle((30, top, W - 30, top + h), radius=22,
                             fill="white", outline="#E5E7EB", width=2)
-        # круг с цифрой
+
         cx, cy = 95, top + h // 2
         r = 38
         d.ellipse((cx - r, cy - r, cx + r, cy + r), fill="#111111")
-        _draw_digit(d, [1, 2, 3][cards.index((top, h, text, kind))], cx, cy, 44)
-        # разделитель
+
+        drawn = False
+        if font_ok and f_num is not None:
+            try:
+                d.text((cx, cy), str(idx), fill="white", font=f_num, anchor="mm")
+                drawn = True
+            except Exception as e:
+                print("digit text draw error:", e)
+        if not drawn:
+            _draw_digit(d, idx, cx, cy, 44)
+
         d.line((160, top + 25, 160, top + h - 25), fill="#E5E7EB", width=3)
-        # текст
+
         if font_ok:
             lines = []
             for part in text.split("\n"):
@@ -430,10 +450,9 @@ def make_instruction_card(out_path: str, bot_username: str):
             for ln in lines:
                 d.text((190, y), ln, fill="#111111", font=f_text)
                 y += line_h
-        # иконка
+
         _draw_icon(d, 780, cy, kind)
 
-    # нижний блок про view-once
     note_top = 580
     d.rounded_rectangle((30, note_top, W - 30, H - 30), radius=22,
                         fill="#FFF7E6", outline="#FFE4A8", width=2)
@@ -453,15 +472,13 @@ def make_instruction_card(out_path: str, bot_username: str):
                 d.text((60, y), wline, fill="#333333", font=f_small)
                 y += 34
     else:
-        # если шрифта нет — хоть цифры и иконки уже есть, оставим рамку
         d.text((60, note_top + 24), ". . .", fill="#999999", font=f_small)
 
     img.save(out_path)
 
 
 def ensure_card(bot_username: str) -> str | None:
-    # имя версии, чтобы старый instruction.png не подхватился
-    p = os.path.join(CARDS_DIR, "instruction_v2.png")
+    p = os.path.join(CARDS_DIR, "instruction_v3.png")
     try:
         if os.path.exists(p) and os.path.getsize(p) > 0:
             return p
