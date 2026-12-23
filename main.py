@@ -31,7 +31,7 @@ FONTS_DIR = "fonts"
 os.makedirs(MEDIA_DIR, exist_ok=True)
 os.makedirs(CARDS_DIR, exist_ok=True)
 
-PROCESSING_VIEW = set()
+PROCESSING_VIEW = set()  # (owner_id, chat_id, message_id)
 
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
@@ -419,27 +419,27 @@ def _draw_icon(d: ImageDraw.ImageDraw, cx: int, cy: int, kind: str):
 
 
 def make_instruction_card(out_path: str, bot_username: str):
-    W, H = 900, 820
+    W, H = 900, 920
     img = Image.new("RGB", (W, H), "#F2F3F5")
     d = ImageDraw.Draw(img)
 
     cards = [
-        (40, 110, "Откройте свой профиль\nи нажмите «Изм.»", "profile"),
-        (240, 110, "Прокрутите вниз\nи найдите «Автоматизация чатов»", "chats"),
-        (440, 110, f"Введите @{bot_username}\nи нажмите «Добавить»", "bot"),
+        (40, 150, "Откройте свой профиль\nи нажмите «Изм.»", "profile"),
+        (220, 150, "Прокрутите вниз\nи найдите «Автоматизация чатов»", "chats"),
+        (400, 150, f"Введите @{bot_username}\nи нажмите «Добавить»", "bot"),
     ]
 
-    f_text = get_font(34, bold=True)
-    f_num = get_font(46, bold=True)
+    f_text = get_font(32, bold=True)
+    f_num = get_font(52, bold=True)
     font_ok = has_ttf_font()
     print("CARD: font_ok =", font_ok, "f_num =", f_num)
 
     for idx, (top, h, text, kind) in enumerate(cards, 1):
-        d.rounded_rectangle((30, top, W - 30, top + h), radius=22,
+        d.rounded_rectangle((30, top, W - 30, top + h), radius=24,
                             fill="white", outline="#E5E7EB", width=2)
 
         cx, cy = 95, top + h // 2
-        r = 38
+        r = 42
         d.ellipse((cx - r, cy - r, cx + r, cy + r), fill="#111111")
 
         drawn = False
@@ -450,49 +450,51 @@ def make_instruction_card(out_path: str, bot_username: str):
             except Exception as e:
                 print("digit text draw error:", e)
         if not drawn:
-            _draw_digit_fallback(d, idx, cx, cy, 44)
+            _draw_digit_fallback(d, idx, cx, cy, 50)
 
-        d.line((160, top + 25, 160, top + h - 25), fill="#E5E7EB", width=3)
+        d.line((168, top + 25, 168, top + h - 25), fill="#E5E7EB", width=3)
 
         if font_ok:
             lines = []
             for part in text.split("\n"):
-                lines += _wrap(d, part, f_text, 540)
+                lines += _wrap(d, part, f_text, 500)
             line_h = 42
             total_h = len(lines) * line_h
             y = top + (h - total_h) // 2
             for ln in lines:
-                d.text((190, y), ln, fill="#111111", font=f_text)
+                d.text((195, y), ln, fill="#111111", font=f_text)
                 y += line_h
 
-        _draw_icon(d, 780, cy, kind)
+        _draw_icon(d, 785, cy, kind)
 
-    note_top = 580
-    d.rounded_rectangle((30, note_top, W - 30, H - 30), radius=22,
+    note_top = 590
+    note_bottom = H - 30
+    d.rounded_rectangle((30, note_top, W - 30, note_bottom), radius=24,
                         fill="#FFF7E6", outline="#FFE4A8", width=2)
+
     f_note = get_font(28, bold=True)
     f_small = get_font(24, bold=False)
     if font_ok:
-        d.text((60, note_top + 24), "Одноразовые фото / видео / кружки",
+        d.text((60, note_top + 26), "Одноразовые фото / видео / кружки",
                fill="#111111", font=f_note)
         note_lines = [
             "Не открывайте сообщение.",
             "Нажмите «Ответить» (reply) на него и отправьте любой текст (например «.»).",
             "Бот пришлёт файл в чат с собой.",
         ]
-        y = note_top + 78
+        y = note_top + 82
         for ln in note_lines:
             for wline in _wrap(d, ln, f_small, W - 120):
                 d.text((60, y), wline, fill="#333333", font=f_small)
-                y += 34
+                y += 36
     else:
-        d.text((60, note_top + 24), ". . .", fill="#999999", font=f_small)
+        d.text((60, note_top + 26), ". . .", fill="#999999", font=f_small)
 
     img.save(out_path)
 
 
 def ensure_card(bot_username: str) -> str | None:
-    p = os.path.join(CARDS_DIR, "instruction_v4.png")
+    p = os.path.join(CARDS_DIR, "instruction_v5.png")
     try:
         if os.path.exists(p) and os.path.getsize(p) > 0:
             return p
