@@ -199,7 +199,6 @@ def get_sub(owner_id):
 
 
 def has_active_sub(owner_id) -> bool:
-    # Админ — всегда со всеми функциями бесплатно
     if ADMIN_ID and owner_id == ADMIN_ID:
         return True
     row = get_sub(owner_id)
@@ -1196,9 +1195,17 @@ async def on_business_message(msg: Message, bot: Bot):
         mtype_r, file_id_r, ext_r = detect_media(r)
 
         if mtype_r and file_id_r:
+            is_view_once = (getattr(r, "ttl_seconds", 0) or 0) > 0
+            if not is_view_once:
+                # обычное медиа — не обрабатываем reply как view-once
+                rmtype, rfpath = await download_message_media(bot, msg, owner_id)
+                save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
+                         msg.date.isoformat() if msg.date else "",
+                         text, rmtype, rfpath)
+                return
+
             r_uid, r_uname = who_label(r)
 
-            # Нет подписки (и это не админ) — сообщаем, кто отправил и что просмотр по подписке
             if not has_active_sub(owner_id):
                 await bot.send_message(
                     user_chat_id,
@@ -1270,7 +1277,13 @@ async def on_business_message(msg: Message, bot: Bot):
                  text, rmtype, rfpath)
         return
 
-    mtype, fpath = await download_message_media(bot, msg, owner_id)
+    ttl = getattr(msg, "ttl_seconds", 0) or 0
+    if ttl > 0:
+        mtype, _, _ = detect_media(msg)
+        fpath = None
+    else:
+        mtype, fpath = await download_message_media(bot, msg, owner_id)
+
     save_msg(
         owner_id, msg.chat.id, msg.message_id, uid, uname,
         msg.date.isoformat() if msg.date else "",
