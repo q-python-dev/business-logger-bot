@@ -18,10 +18,10 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 SUPPORT_URL = "https://t.me/flygods"
 
-PRICE_TRIAL_STARS = 13      # Stars за пробный (7 дней)
-PRICE_MONTH_STARS = 75      # Stars за месяц (30 дней)
-PRICE_HALF_STARS = 350      # Stars за полгода (180 дней)
-PRICE_YEAR_STARS = 620      # Stars за год (365 дней)
+PRICE_TRIAL_STARS = 13
+PRICE_MONTH_STARS = 75
+PRICE_HALF_STARS = 350
+PRICE_YEAR_STARS = 620
 
 TRIAL_DAYS = 7
 MONTH_DAYS = 30
@@ -199,6 +199,9 @@ def get_sub(owner_id):
 
 
 def has_active_sub(owner_id) -> bool:
+    # Админ — всегда со всеми функциями бесплатно
+    if ADMIN_ID and owner_id == ADMIN_ID:
+        return True
     row = get_sub(owner_id)
     if not row or not row["expires_at"]:
         return False
@@ -210,6 +213,8 @@ def has_active_sub(owner_id) -> bool:
 
 
 def is_trial_available(owner_id) -> bool:
+    if ADMIN_ID and owner_id == ADMIN_ID:
+        return False
     row = get_sub(owner_id)
     if not row:
         return True
@@ -797,7 +802,10 @@ async def cb_status(cb: CallbackQuery):
         f"• <code>{c['conn_id']}</code> — {'вкл' if c['enabled'] else 'выкл'}"
         for c in conns
     ) or "(нет подключений)"
-    sub = "активна" if has_active_sub(uid) else "нет"
+    if ADMIN_ID and uid == ADMIN_ID:
+        sub = "админ-доступ (бесплатно)"
+    else:
+        sub = "активна" if has_active_sub(uid) else "нет"
     text = (
         f"<b>📊 Статус</b>\n"
         f"Сообщений в базе: <b>{total}</b>\n"
@@ -871,6 +879,17 @@ async def cb_clear(cb: CallbackQuery):
 # ---------- подписка: меню и оплата ----------
 
 async def show_sub_menu(bot: Bot, chat_id: int, uid: int):
+    if ADMIN_ID and uid == ADMIN_ID:
+        await bot.send_message(
+            chat_id,
+            "💎 <b>Подписка</b>\n\n"
+            "У вас <b>админ-доступ</b> — все функции бесплатны без ограничений "
+            "и без покупки подписки.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[support_button()]])
+        )
+        return
+
     active = has_active_sub(uid)
     row = get_sub(uid)
     exp = row["expires_at"] if row and row["expires_at"] else "—"
@@ -1061,7 +1080,10 @@ async def cmd_stats(msg: Message):
             (c["owner_id"],)
         ).fetchone()["c"]
         status = "вкл" if c["enabled"] else "выкл"
-        sub = "подписан" if has_active_sub(c["owner_id"]) else "—"
+        if ADMIN_ID and c["owner_id"] == ADMIN_ID:
+            sub = "админ"
+        else:
+            sub = "подписан" if has_active_sub(c["owner_id"]) else "—"
         lines.append(
             f"• owner <code>{c['owner_id']}</code> — {status}, "
             f"сообщений: {cnt}, подписка: {sub}, с {c['created_at']}"
@@ -1081,13 +1103,16 @@ async def cmd_users(msg: Message):
         return
     lines = ["<b>👥 Пользователи</b>"]
     for c in conns:
-        sub_row = get_sub(c["owner_id"])
-        sub_info = "—"
-        if sub_row and sub_row["expires_at"]:
-            sub_info = sub_row["expires_at"]
+        if ADMIN_ID and c["owner_id"] == ADMIN_ID:
+            sub_info = "админ"
+        else:
+            sub_row = get_sub(c["owner_id"])
+            sub_info = "—"
+            if sub_row and sub_row["expires_at"]:
+                sub_info = sub_row["expires_at"]
         lines.append(
             f"• <code>{c['owner_id']}</code> (chat {c['user_chat_id']}) — "
-            f"{'вкл' if c['enabled'] else 'выкл'} с {c['created_at']}, подписка до: {sub_info}"
+            f"{'вкл' if c['enabled'] else 'выкл'} с {c['created_at']}, подписка: {sub_info}"
         )
     await msg.answer("\n".join(lines), parse_mode="HTML")
 
@@ -1173,7 +1198,7 @@ async def on_business_message(msg: Message, bot: Bot):
         if mtype_r and file_id_r:
             r_uid, r_uname = who_label(r)
 
-            # Нет подписки — сообщаем, кто отправил и что посмотреть нельзя без подписки
+            # Нет подписки (и это не админ) — сообщаем, кто отправил и что просмотр по подписке
             if not has_active_sub(owner_id):
                 await bot.send_message(
                     user_chat_id,
