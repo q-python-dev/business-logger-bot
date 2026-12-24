@@ -337,6 +337,9 @@ def detect_media(msg: Message):
     return None, None, None
 
 
+PROTECTED_SENTINEL = "__protected__"
+
+
 def had_file(rec) -> bool:
     if rec is None:
         return False
@@ -1190,86 +1193,62 @@ async def on_business_message(msg: Message, bot: Bot):
     uid, uname = who_label(msg)
     text = msg.text or msg.caption or ""
 
+    # 1) Reply от владельца на сообщение с медиа — обрабатываем только view-once
     if msg.reply_to_message and uid == owner_id:
         r = msg.reply_to_message
         mtype_r, file_id_r, ext_r = detect_media(r)
 
         if mtype_r and file_id_r:
-            is_view_once = (getattr(r, "ttl_seconds", 0) or 0) > 0
-            if not is_view_once:
-                # обычное медиа — не обрабатываем reply как view-once
-                rmtype, rfpath = await download_message_media(bot, msg, owner_id)
-                save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
-                         msg.date.isoformat() if msg.date else "",
-                         text, rmtype, rfpath)
-                return
-
             r_uid, r_uname = who_label(r)
-
-            if not has_active_sub(owner_id):
-                await bot.send_message(
-                    user_chat_id,
-                    f"🔒 {user_link(r_uid, r_uname)} отправил(а) одноразовое "
-                    f"<b>{media_type_ru(mtype_r)}</b>.\n\n"
-                    f"Просмотр и сохранение доступны только с подпиской.",
-                    parse_mode="HTML",
-                    reply_markup=sub_lock_inline()
-                )
-                rmtype, rfpath = await download_message_media(bot, msg, owner_id)
-                save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
-                         msg.date.isoformat() if msg.date else "",
-                         text, rmtype, rfpath)
-                return
-
-            key = (owner_id, msg.chat.id, r.message_id)
             rec = get_msg(owner_id, msg.chat.id, r.message_id)
 
-            is_recent = True
-            if r.date:
-                try:
-                    is_recent = (datetime.now() - r.date.replace(tzinfo=None)) < timedelta(hours=6)
-                except Exception:
-                    is_recent = True
+            protected = rec is not None and str(rec["file_path"] or "") == PROTECTED_SENTINEL
+            pending = rec is not None and not protected and not had_file(rec)
 
-            should_try = False
-            if not had_file(rec):
-                if rec is not None:
-                    should_try = True
-                elif is_recent:
-                    should_try = True
+            if pending:
+                if not has_active_sub(owner_id):
+                    await bot.send_message(
+                        user_chat_id,
+                        f"🔒 {user_link(r_uid, r_uname)} отправил(а) одноразовое "
+                        f"<b>{media_type_ru(mtype_r)}</b>.\n\n"
+                        f"Просмотр и сохранение доступны только с подпиской.",
+                        parse_mode="HTML",
+                        reply_markup=sub_lock_inline()
+                    )
+                else:
+                    key = (owner_id, msg.chat.id, r.message_id)
+                    if key not in PROCESSING_VIEW:
+                        PROCESSING_VIEW.add(key)
+                        try:
+                            filename = f"{owner_id}_{msg.chat.id}_{r.message_id}_{mtype_r}{ext_r}"
+                            path = os.path.join(MEDIA_DIR, filename)
+                            fpath = None
+                            try:
+                                await bot.download(file_id_r, destination=path)
+                                if os.path.isfile(path) and os.path.getsize(path) > 0:
+                                    fpath = path
+                            except Exception as exc:
+                                print("reply download error:", exc)
 
-            if should_try and key not in PROCESSING_VIEW:
-                PROCESSING_VIEW.add(key)
-                try:
-                    filename = f"{owner_id}_{msg.chat.id}_{r.message_id}_{mtype_r}{ext_r}"
-                    path = os.path.join(MEDIA_DIR, filename)
-                    fpath = None
-                    try:
-                        await bot.download(file_id_r, destination=path)
-                        if os.path.isfile(path) and os.path.getsize(path) > 0:
-                            fpath = path
-                    except Exception as exc:
-                        print("reply download error:", exc)
+                            r_text = r.text or r.caption or ""
 
-                    r_text = r.text or r.caption or ""
-
-                    if fpath:
-                        save_msg(owner_id, msg.chat.id, r.message_id, r_uid, r_uname,
-                                 r.date.isoformat() if r.date else "",
-                                 r_text, mtype_r, fpath)
-                        header = (f"👁 <i>одноразовое сообщение</i> · "
-                                  f"{user_link(r_uid, r_uname)}")
-                        body = f"<blockquote>{esc(r_text)}</blockquote>" if r_text else ""
-                        await send_log(bot, user_chat_id, header, body, fpath, mtype_r)
-                    else:
-                        await bot.send_message(
-                            user_chat_id,
-                            f"⚠️ Не удалось скачать {mtype_r} из reply #{r.message_id} "
-                            f"(возможно, уже открыто).",
-                            parse_mode="HTML"
-                        )
-                finally:
-                    PROCESSING_VIEW.discard(key)
+                            if fpath:
+                                save_msg(owner_id, msg.chat.id, r.message_id, r_uid, r_uname,
+                                         r.date.isoformat() if r.date else "",
+                                         r_text, mtype_r, fpath)
+                                header = (f"👁 <i>одноразовое сообщение</i> · "
+                                          f"{user_link(r_uid, r_uname)}")
+                                body = f"<blockquote>{esc(r_text)}</blockquote>" if r_text else ""
+                                await send_log(bot, user_chat_id, header, body, fpath, mtype_r)
+                            else:
+                                await bot.send_message(
+                                    user_chat_id,
+                                    f"⚠️ Не удалось скачать {mtype_r} из reply #{r.message_id} "
+                                    f"(возможно, уже открыто).",
+                                    parse_mode="HTML"
+                                )
+                        finally:
+                            PROCESSING_VIEW.discard(key)
 
         rmtype, rfpath = await download_message_media(bot, msg, owner_id)
         save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
@@ -1277,21 +1256,22 @@ async def on_business_message(msg: Message, bot: Bot):
                  text, rmtype, rfpath)
         return
 
-    ttl = getattr(msg, "ttl_seconds", 0) or 0
-    if ttl > 0:
-        mtype, _, _ = detect_media(msg)
-        fpath = None
-    else:
-        mtype, fpath = await download_message_media(bot, msg, owner_id)
+    # 2) Обычное новое сообщение
+    protected_flag = bool(getattr(msg, "has_protected_content", False))
+    mtype, fpath = await download_message_media(bot, msg, owner_id)
+
+    save_fpath = fpath
+    if mtype and not fpath and protected_flag:
+        save_fpath = PROTECTED_SENTINEL
 
     save_msg(
         owner_id, msg.chat.id, msg.message_id, uid, uname,
         msg.date.isoformat() if msg.date else "",
-        text, mtype, fpath
+        text, mtype, save_fpath
     )
 
     if mtype and not fpath:
-        if getattr(msg, "has_protected_content", False):
+        if protected_flag:
             await bot.send_message(
                 user_chat_id,
                 "ℹ️ Telegram пометил вложение как защищённое; оно не сохранено.\n"
@@ -1394,7 +1374,7 @@ async def on_deleted(event: BusinessMessagesDeleted, bot: Bot):
         body = f"<blockquote>{esc(rec['text'])}</blockquote>" if rec["text"] else ""
         fpath = rec["file_path"]
 
-        if fpath and os.path.exists(fpath):
+        if fpath and fpath != PROTECTED_SENTINEL and os.path.exists(fpath):
             await send_log(bot, user_chat_id, header, body,
                            fpath, rec["media_type"])
         else:
