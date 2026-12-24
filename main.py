@@ -45,6 +45,7 @@ os.makedirs(MEDIA_DIR, exist_ok=True)
 os.makedirs(CARDS_DIR, exist_ok=True)
 
 PROCESSING_VIEW = set()
+PROTECTED_SENTINEL = "__protected__"
 
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
@@ -337,9 +338,6 @@ def detect_media(msg: Message):
     return None, None, None
 
 
-PROTECTED_SENTINEL = "__protected__"
-
-
 def had_file(rec) -> bool:
     if rec is None:
         return False
@@ -348,6 +346,8 @@ def had_file(rec) -> bool:
         return False
     fp = str(fp).strip()
     if not fp or fp.lower() in ("none", "null"):
+        return False
+    if fp == PROTECTED_SENTINEL:
         return False
     return True
 
@@ -867,7 +867,7 @@ async def cb_clear(cb: CallbackQuery):
     ).fetchall()
     for row in rows:
         path = row["file_path"]
-        if path and os.path.isfile(path):
+        if path and path != PROTECTED_SENTINEL and os.path.isfile(path):
             try:
                 os.remove(path)
             except OSError as exc:
@@ -1193,7 +1193,7 @@ async def on_business_message(msg: Message, bot: Bot):
     uid, uname = who_label(msg)
     text = msg.text or msg.caption or ""
 
-    # 1) Reply от владельца на сообщение с медиа — обрабатываем только view-once
+    # 1) Reply от владельца на сообщение с медиа — обрабатываем как view-once
     if msg.reply_to_message and uid == owner_id:
         r = msg.reply_to_message
         mtype_r, file_id_r, ext_r = detect_media(r)
@@ -1202,8 +1202,20 @@ async def on_business_message(msg: Message, bot: Bot):
             r_uid, r_uname = who_label(r)
             rec = get_msg(owner_id, msg.chat.id, r.message_id)
 
-            protected = rec is not None and str(rec["file_path"] or "") == PROTECTED_SENTINEL
-            pending = rec is not None and not protected and not had_file(rec)
+            if rec is None:
+                # Записи нет — вероятно view-once, для которого Telegram не прислал
+                # business_message. Пробуем, только если исходное сообщение свежее
+                # (за последние 2 часа), чтобы не пересылать старые обычные медиа.
+                is_recent = False
+                if r.date:
+                    try:
+                        is_recent = (datetime.now() - r.date.replace(tzinfo=None)) < timedelta(hours=2)
+                    except Exception:
+                        is_recent = False
+                pending = is_recent
+            else:
+                protected = str(rec["file_path"] or "") == PROTECTED_SENTINEL
+                pending = not protected and not had_file(rec)
 
             if pending:
                 if not has_active_sub(owner_id):
