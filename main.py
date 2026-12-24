@@ -8,14 +8,25 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import (BusinessConnection, BusinessMessagesDeleted,
                            CallbackQuery, FSInputFile, InlineKeyboardButton,
-                           InlineKeyboardMarkup, KeyboardButton, Message,
-                           ReplyKeyboardMarkup)
+                           InlineKeyboardMarkup, KeyboardButton, LabeledPrice,
+                           Message, PreCheckoutQuery, ReplyKeyboardMarkup,
+                           SuccessfulPayment)
 from PIL import Image, ImageDraw, ImageFont
 
 # ==========================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 SUPPORT_URL = "https://t.me/flygods"
+
+PRICE_TRIAL_STARS = 13      # Stars за пробный (7 дней)
+PRICE_MONTH_STARS = 75      # Stars за месяц (30 дней)
+PRICE_HALF_STARS = 350      # Stars за полгода (180 дней)
+PRICE_YEAR_STARS = 620      # Stars за год (365 дней)
+
+TRIAL_DAYS = 7
+MONTH_DAYS = 30
+HALF_DAYS = 180
+YEAR_DAYS = 365
 # ==========================================
 
 _data_root = os.getenv("DATA_DIR")
@@ -45,6 +56,15 @@ CREATE TABLE IF NOT EXISTS connections (
     user_chat_id INTEGER,
     enabled INTEGER DEFAULT 1,
     log_own INTEGER DEFAULT 0,
+    created_at TEXT
+)
+""")
+db.execute("""
+CREATE TABLE IF NOT EXISTS subscriptions (
+    owner_id INTEGER PRIMARY KEY,
+    plan TEXT,
+    expires_at TEXT,
+    trial_used INTEGER DEFAULT 0,
     created_at TEXT
 )
 """)
@@ -115,6 +135,18 @@ def trim_caption(s: str, limit: int = 1024) -> str:
     return s if len(s) <= limit else s[:limit - 3] + "..."
 
 
+def media_type_ru(mtype: str) -> str:
+    return {
+        "photo": "фото",
+        "video": "видео",
+        "video_note": "кружок",
+        "animation": "гиф",
+        "voice": "голосовое",
+        "document": "документ",
+        "media": "медиа",
+    }.get(mtype, mtype or "медиа")
+
+
 def upsert_conn(conn_id, owner_id, user_chat_id, enabled):
     db.execute("""
     INSERT INTO connections (conn_id, owner_id, user_chat_id, enabled, created_at)
@@ -156,6 +188,58 @@ def set_log_own(owner_id, value: bool):
     db.execute("UPDATE connections SET log_own=? WHERE owner_id=?",
                (int(value), owner_id))
     db.commit()
+
+
+# ---------- подписки ----------
+
+def get_sub(owner_id):
+    return db.execute(
+        "SELECT * FROM subscriptions WHERE owner_id=?", (owner_id,)
+    ).fetchone()
+
+
+def has_active_sub(owner_id) -> bool:
+    row = get_sub(owner_id)
+    if not row or not row["expires_at"]:
+        return False
+    try:
+        exp = datetime.fromisoformat(row["expires_at"])
+    except Exception:
+        return False
+    return exp > datetime.now()
+
+
+def is_trial_available(owner_id) -> bool:
+    row = get_sub(owner_id)
+    if not row:
+        return True
+    return row["trial_used"] == 0 and not has_active_sub(owner_id)
+
+
+def activate_sub(owner_id, plan, days, is_trial=False):
+    row = get_sub(owner_id)
+    now = datetime.now()
+    base = now
+    if row and row["expires_at"]:
+        try:
+            exp = datetime.fromisoformat(row["expires_at"])
+            if exp > now:
+                base = exp
+        except Exception:
+            pass
+    new_exp = base + timedelta(days=days)
+    trial_used = 1
+    db.execute("""
+    INSERT INTO subscriptions (owner_id, plan, expires_at, trial_used, created_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(owner_id) DO UPDATE SET
+        plan=excluded.plan,
+        expires_at=excluded.expires_at,
+        trial_used=excluded.trial_used
+    """, (owner_id, plan, new_exp.isoformat(timespec="seconds"),
+          trial_used, now.isoformat(timespec="seconds")))
+    db.commit()
+    return new_exp
 
 
 async def ensure_conn(bot: Bot, conn_id):
@@ -242,6 +326,8 @@ def detect_media(msg: Message):
         return "video", msg.video.file_id, ".mp4"
     if msg.animation:
         return "animation", msg.animation.file_id, ".mp4"
+    if msg.voice:
+        return "voice", msg.voice.file_id, ".ogg"
     if msg.document:
         return "document", msg.document.file_id, ".bin"
     return None, None, None
@@ -290,7 +376,7 @@ def user_link(uid, name):
     return esc(name)
 
 
-# ---------- загрузка шрифта ----------
+# ---------- шрифты ----------
 
 _FONT_CACHE = {}
 
@@ -477,7 +563,7 @@ def make_instruction_card(out_path: str, bot_username: str):
     f_note = get_font(28, bold=True)
     f_small = get_font(24, bold=False)
     if font_ok:
-        d.text((60, note_top + 26), "Одноразовые фото / видео / кружки",
+        d.text((60, note_top + 26), "Одноразовые фото / видео / голосовые",
                fill="#111111", font=f_note)
         note_lines = [
             "Не открывайте сообщение.",
@@ -536,6 +622,7 @@ def start_inline(bot_username: str):
         )
     return InlineKeyboardMarkup(inline_keyboard=[
         [copy_btn],
+        [InlineKeyboardButton(text="💎 Подписка", callback_data="sub_menu")],
         [InlineKeyboardButton(text="Подробная инструкция",
                               callback_data="full_help")],
         [support_button()],
@@ -551,10 +638,13 @@ def skip_inline():
 def menu_inline(owner_id: int):
     log_own = get_log_own(owner_id)
     toggle_label = f"⚙️ Логировать мои действия: {'ВКЛ' if log_own else 'ВЫКЛ'}"
+    sub = has_active_sub(owner_id)
+    sub_label = "💎 Подписка: активна" if sub else "💎 Подписка: нет"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📊 Статус", callback_data="menu_status")],
         [InlineKeyboardButton(text="🕘 Последние логи", callback_data="menu_last")],
         [InlineKeyboardButton(text=toggle_label, callback_data="toggle_log_own")],
+        [InlineKeyboardButton(text=sub_label, callback_data="sub_menu")],
         [InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help")],
         [InlineKeyboardButton(text="🧹 Очистить мою базу", callback_data="menu_clear")],
         [support_button()],
@@ -564,6 +654,12 @@ def menu_inline(owner_id: int):
 def help_inline():
     return InlineKeyboardMarkup(inline_keyboard=[
         [support_button()],
+    ])
+
+
+def sub_lock_inline():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💎 Оформить подписку", callback_data="sub_menu")],
     ])
 
 
@@ -595,6 +691,10 @@ async def send_log(bot: Bot, chat_id: int, header: str, body_html: str,
             await bot.send_animation(chat_id, FSInputFile(media_path), caption=cap,
                                      parse_mode="HTML", reply_markup=kb)
             return
+        if mtype == "voice":
+            await bot.send_voice(chat_id, FSInputFile(media_path), caption=cap,
+                                 parse_mode="HTML", reply_markup=kb)
+            return
         if mtype == "document":
             await bot.send_document(chat_id, FSInputFile(media_path), caption=cap,
                                     parse_mode="HTML", reply_markup=kb)
@@ -614,7 +714,7 @@ async def cmd_start(msg: Message, bot: Bot):
         "<b>Подключите бота к аккаунту</b>, чтобы он помогал в переписке "
         "в нужный момент.\n\n"
         "Одноразовые: не открывайте сообщение, ответьте на него reply — "
-        "бот пришлёт файл.\n\n"
+        "бот пришлёт файл (по подписке).\n\n"
         "По вопросам — @flygods"
     )
 
@@ -654,12 +754,12 @@ async def cb_full_help(cb: CallbackQuery):
         "3. Введите юзернейм бота и нажмите «Добавить».\n"
         "4. Выберите «Все личные чаты, кроме…».\n\n"
         "<b>Что попадает в журнал:</b>\n"
-        "Обычные текстовые сообщения, фото, видео и видеосообщения из выбранных чатов, "
+        "Обычные текстовые сообщения, фото, видео, голосовые и видеосообщения, "
         "а также события редактирования и удаления.\n\n"
         "<b>Как сохранить одноразовое (view-once):</b>\n"
-        "Когда приходит одноразовое фото/видео/кружок, <b>не открывайте его</b> — "
+        "Когда приходит одноразовое фото/видео/голосовое/кружок, <b>не открывайте его</b> — "
         "нажмите «Ответить» (reply) на него и отправьте любой текст (например «.»). "
-        "Бот сразу пришлёт файл в этот чат.\n\n"
+        "Бот пришлёт файл в этот чат. Функция доступна по подписке (💎 Подписка).\n\n"
         "Поддержка: @flygods",
         parse_mode="HTML",
         reply_markup=help_inline()
@@ -697,12 +797,14 @@ async def cb_status(cb: CallbackQuery):
         f"• <code>{c['conn_id']}</code> — {'вкл' if c['enabled'] else 'выкл'}"
         for c in conns
     ) or "(нет подключений)"
+    sub = "активна" if has_active_sub(uid) else "нет"
     text = (
         f"<b>📊 Статус</b>\n"
         f"Сообщений в базе: <b>{total}</b>\n"
         f"Удалено зафиксировано: <b>{deleted}</b>\n"
         f"Логирование моих действий: "
         f"<b>{'ВКЛ' if get_log_own(uid) else 'ВЫКЛ'}</b>\n"
+        f"Подписка: <b>{sub}</b>\n"
         f"Подключения:\n{conn_lines}"
     )
     await cb.message.answer(text, parse_mode="HTML")
@@ -766,6 +868,178 @@ async def cb_clear(cb: CallbackQuery):
     await cb.answer()
 
 
+# ---------- подписка: меню и оплата ----------
+
+async def show_sub_menu(bot: Bot, chat_id: int, uid: int):
+    active = has_active_sub(uid)
+    row = get_sub(uid)
+    exp = row["expires_at"] if row and row["expires_at"] else "—"
+    trial_avail = is_trial_available(uid)
+
+    lines = [
+        "<b>💎 Подписка</b>",
+        f"Статус: <b>{'активна' if active else 'нет'}</b>",
+    ]
+    if active:
+        lines.append(f"Действует до: <code>{exp}</code>")
+    lines.append("")
+    lines.append("Сохранение одноразовых (view-once) фото / видео / голосовых / кружков "
+                 "доступно только с подпиской.")
+    lines.append("")
+    if trial_avail:
+        lines.append(f"Пробный: {PRICE_TRIAL_STARS} ⭐ / {TRIAL_DAYS} дн. (один раз)")
+    lines.append(f"Месяц: {PRICE_MONTH_STARS} ⭐ / {MONTH_DAYS} дн.")
+    lines.append(f"Полгода: {PRICE_HALF_STARS} ⭐ / {HALF_DAYS} дн.")
+    lines.append(f"Год: {PRICE_YEAR_STARS} ⭐ / {YEAR_DAYS} дн.")
+
+    kb = []
+    if trial_avail:
+        kb.append([InlineKeyboardButton(
+            text=f"Пробный — {PRICE_TRIAL_STARS}⭐ / {TRIAL_DAYS} дн.",
+            callback_data="buy_trial")])
+    kb.append([InlineKeyboardButton(
+        text=f"Месяц — {PRICE_MONTH_STARS}⭐ / {MONTH_DAYS} дн.",
+        callback_data="buy_month")])
+    kb.append([InlineKeyboardButton(
+        text=f"Полгода — {PRICE_HALF_STARS}⭐ / {HALF_DAYS} дн.",
+        callback_data="buy_half")])
+    kb.append([InlineKeyboardButton(
+        text=f"Год — {PRICE_YEAR_STARS}⭐ / {YEAR_DAYS} дн.",
+        callback_data="buy_year")])
+    kb.append([support_button()])
+
+    await bot.send_message(chat_id, "\n".join(lines), parse_mode="HTML",
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+@dp.message(Command("subscribe"))
+async def cmd_subscribe(msg: Message, bot: Bot):
+    if msg.chat.type != "private":
+        return
+    await show_sub_menu(bot, msg.chat.id, msg.from_user.id)
+
+
+@dp.callback_query(F.data == "sub_menu")
+async def cb_sub_menu(cb: CallbackQuery, bot: Bot):
+    await show_sub_menu(bot, cb.message.chat.id, cb.from_user.id)
+    await cb.answer()
+
+
+async def send_invoice_for(bot: Bot, chat_id: int, owner_id: int, plan: str):
+    if plan == "trial":
+        amount = PRICE_TRIAL_STARS
+        title = f"Пробный тариф {TRIAL_DAYS} дней"
+        payload = f"trial:{owner_id}"
+    elif plan == "month":
+        amount = PRICE_MONTH_STARS
+        title = f"Подписка на {MONTH_DAYS} дней"
+        payload = f"month:{owner_id}"
+    elif plan == "half":
+        amount = PRICE_HALF_STARS
+        title = f"Подписка на {HALF_DAYS} дней (полгода)"
+        payload = f"half:{owner_id}"
+    elif plan == "year":
+        amount = PRICE_YEAR_STARS
+        title = f"Подписка на {YEAR_DAYS} дней (год)"
+        payload = f"year:{owner_id}"
+    else:
+        return
+
+    await bot.send_invoice(
+        chat_id=chat_id,
+        title=title,
+        description="Сохранение одноразовых (view-once) медиа и голосовых",
+        payload=payload,
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label=title, amount=amount)],
+    )
+
+
+@dp.callback_query(F.data == "buy_trial")
+async def cb_buy_trial(cb: CallbackQuery, bot: Bot):
+    uid = cb.from_user.id
+    if not is_trial_available(uid):
+        await cb.answer("Пробный тариф уже использован", show_alert=True)
+        return
+    await send_invoice_for(bot, cb.message.chat.id, uid, "trial")
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "buy_month")
+async def cb_buy_month(cb: CallbackQuery, bot: Bot):
+    await send_invoice_for(bot, cb.message.chat.id, cb.from_user.id, "month")
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "buy_half")
+async def cb_buy_half(cb: CallbackQuery, bot: Bot):
+    await send_invoice_for(bot, cb.message.chat.id, cb.from_user.id, "half")
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "buy_year")
+async def cb_buy_year(cb: CallbackQuery, bot: Bot):
+    await send_invoice_for(bot, cb.message.chat.id, cb.from_user.id, "year")
+    await cb.answer()
+
+
+@dp.pre_checkout_query()
+async def pre_checkout(q: PreCheckoutQuery, bot: Bot):
+    try:
+        payload = q.invoice_payload or ""
+        allowed = ("trial:", "month:", "half:", "year:")
+        if not payload.startswith(allowed):
+            await bot.answer_pre_checkout_query(q.id, ok=False,
+                                                error_message="Неверный заказ")
+            return
+        owner_id = int(payload.split(":", 1)[1])
+        if owner_id != q.from_user.id:
+            await bot.answer_pre_checkout_query(q.id, ok=False,
+                                                error_message="Оплата не для вас")
+            return
+    except Exception as e:
+        print("pre_checkout error:", e)
+        await bot.answer_pre_checkout_query(q.id, ok=False, error_message="Ошибка")
+        return
+    await bot.answer_pre_checkout_query(q.id, ok=True)
+
+
+@dp.message(F.successful_payment)
+async def on_payment(msg: Message, bot: Bot):
+    sp: SuccessfulPayment = msg.successful_payment
+    payload = sp.invoice_payload or ""
+    try:
+        if payload.startswith("trial:"):
+            owner_id = int(payload.split(":", 1)[1])
+            exp = activate_sub(owner_id, "trial", TRIAL_DAYS, is_trial=True)
+            text = (f"✅ Пробный тариф активирован.\n"
+                    f"Действует до: <code>{exp.isoformat(timespec='seconds')}</code>")
+        elif payload.startswith("month:"):
+            owner_id = int(payload.split(":", 1)[1])
+            exp = activate_sub(owner_id, "month", MONTH_DAYS, is_trial=False)
+            text = (f"✅ Подписка на месяц активирована.\n"
+                    f"Действует до: <code>{exp.isoformat(timespec='seconds')}</code>")
+        elif payload.startswith("half:"):
+            owner_id = int(payload.split(":", 1)[1])
+            exp = activate_sub(owner_id, "half", HALF_DAYS, is_trial=False)
+            text = (f"✅ Подписка на полгода активирована.\n"
+                    f"Действует до: <code>{exp.isoformat(timespec='seconds')}</code>")
+        elif payload.startswith("year:"):
+            owner_id = int(payload.split(":", 1)[1])
+            exp = activate_sub(owner_id, "year", YEAR_DAYS, is_trial=False)
+            text = (f"✅ Подписка на год активирована.\n"
+                    f"Действует до: <code>{exp.isoformat(timespec='seconds')}</code>")
+        else:
+            text = "⚠️ Неизвестный платёж"
+    except Exception as e:
+        print("on_payment error:", e)
+        text = "⚠️ Ошибка активации подписки"
+    await msg.answer(text, parse_mode="HTML")
+
+
+# ---------- админ: статистика и ручное управление ----------
+
 @dp.message(Command("stats"))
 async def cmd_stats(msg: Message):
     if msg.from_user.id != ADMIN_ID:
@@ -787,9 +1061,10 @@ async def cmd_stats(msg: Message):
             (c["owner_id"],)
         ).fetchone()["c"]
         status = "вкл" if c["enabled"] else "выкл"
+        sub = "подписан" if has_active_sub(c["owner_id"]) else "—"
         lines.append(
             f"• owner <code>{c['owner_id']}</code> — {status}, "
-            f"сообщений: {cnt}, с {c['created_at']}"
+            f"сообщений: {cnt}, подписка: {sub}, с {c['created_at']}"
         )
     await msg.answer("\n".join(lines), parse_mode="HTML")
 
@@ -806,11 +1081,53 @@ async def cmd_users(msg: Message):
         return
     lines = ["<b>👥 Пользователи</b>"]
     for c in conns:
+        sub_row = get_sub(c["owner_id"])
+        sub_info = "—"
+        if sub_row and sub_row["expires_at"]:
+            sub_info = sub_row["expires_at"]
         lines.append(
             f"• <code>{c['owner_id']}</code> (chat {c['user_chat_id']}) — "
-            f"{'вкл' if c['enabled'] else 'выкл'} с {c['created_at']}"
+            f"{'вкл' if c['enabled'] else 'выкл'} с {c['created_at']}, подписка до: {sub_info}"
         )
     await msg.answer("\n".join(lines), parse_mode="HTML")
+
+
+@dp.message(Command("grant"))
+async def cmd_grant(msg: Message):
+    if msg.from_user.id != ADMIN_ID:
+        return
+    parts = (msg.text or "").split()
+    if len(parts) < 3:
+        await msg.answer("Использование: /grant <owner_id> <days>")
+        return
+    try:
+        owner_id = int(parts[1])
+        days = int(parts[2])
+    except Exception:
+        await msg.answer("Неверные аргументы")
+        return
+    exp = activate_sub(owner_id, "manual", days, is_trial=False)
+    await msg.answer(f"✅ Выдана подписка {owner_id} на {days} дн. до "
+                     f"{exp.isoformat(timespec='seconds')}")
+
+
+@dp.message(Command("revoke"))
+async def cmd_revoke(msg: Message):
+    if msg.from_user.id != ADMIN_ID:
+        return
+    parts = (msg.text or "").split()
+    if len(parts) < 2:
+        await msg.answer("Использование: /revoke <owner_id>")
+        return
+    try:
+        owner_id = int(parts[1])
+    except Exception:
+        await msg.answer("Неверный ID")
+        return
+    db.execute("UPDATE subscriptions SET expires_at=? WHERE owner_id=?",
+               (datetime.now().isoformat(timespec="seconds"), owner_id))
+    db.commit()
+    await msg.answer(f"✅ Подписка {owner_id} отозвана.")
 
 
 @dp.business_connection()
@@ -854,6 +1171,24 @@ async def on_business_message(msg: Message, bot: Bot):
         mtype_r, file_id_r, ext_r = detect_media(r)
 
         if mtype_r and file_id_r:
+            r_uid, r_uname = who_label(r)
+
+            # Нет подписки — сообщаем, кто отправил и что посмотреть нельзя без подписки
+            if not has_active_sub(owner_id):
+                await bot.send_message(
+                    user_chat_id,
+                    f"🔒 {user_link(r_uid, r_uname)} отправил(а) одноразовое "
+                    f"<b>{media_type_ru(mtype_r)}</b>.\n\n"
+                    f"Просмотр и сохранение доступны только с подпиской.",
+                    parse_mode="HTML",
+                    reply_markup=sub_lock_inline()
+                )
+                rmtype, rfpath = await download_message_media(bot, msg, owner_id)
+                save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
+                         msg.date.isoformat() if msg.date else "",
+                         text, rmtype, rfpath)
+                return
+
             key = (owner_id, msg.chat.id, r.message_id)
             rec = get_msg(owner_id, msg.chat.id, r.message_id)
 
@@ -884,7 +1219,6 @@ async def on_business_message(msg: Message, bot: Bot):
                     except Exception as exc:
                         print("reply download error:", exc)
 
-                    r_uid, r_uname = who_label(r)
                     r_text = r.text or r.caption or ""
 
                     if fpath:
@@ -929,7 +1263,8 @@ async def on_business_message(msg: Message, bot: Bot):
             await bot.send_message(
                 user_chat_id,
                 f"👁 <i>вероятно одноразовое {mtype}</i> · {user_link(uid, uname)}\n\n"
-                f"⚠️ Не открывай его. Ответь на него reply в чате, чтобы сохранить.",
+                f"⚠️ Не открывай его. Ответь на него reply в чате, чтобы сохранить "
+                f"(по подписке).",
                 parse_mode="HTML"
             )
 
@@ -1033,11 +1368,13 @@ async def on_deleted(event: BusinessMessagesDeleted, bot: Bot):
 
 async def set_commands(bot: Bot):
     from aiogram.types import (BotCommand, BotCommandScopeChat,
-                               BotCommandScopeDefault, BotCommandScopeAllPrivateChats)
+                               BotCommandScopeDefault,
+                               BotCommandScopeAllPrivateChats)
 
     public_cmds = [
         BotCommand(command="start", description="Запуск и инструкция"),
         BotCommand(command="menu", description="Главное меню"),
+        BotCommand(command="subscribe", description="Подписка"),
     ]
 
     try:
@@ -1050,9 +1387,12 @@ async def set_commands(bot: Bot):
         admin_cmds = public_cmds + [
             BotCommand(command="stats", description="Статистика (админ)"),
             BotCommand(command="users", description="Пользователи (админ)"),
+            BotCommand(command="grant", description="Выдать подписку (админ)"),
+            BotCommand(command="revoke", description="Отозвать подписку (админ)"),
         ]
         try:
-            await bot.set_my_commands(admin_cmds, scope=BotCommandScopeChat(chat_id=ADMIN_ID))
+            await bot.set_my_commands(admin_cmds,
+                                      scope=BotCommandScopeChat(chat_id=ADMIN_ID))
         except Exception as e:
             print("set admin commands error:", e)
 
@@ -1068,6 +1408,7 @@ async def main():
         allowed_updates=[
             "message",
             "callback_query",
+            "pre_checkout_query",
             "business_connection",
             "business_message",
             "edited_business_message",
