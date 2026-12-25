@@ -136,6 +136,10 @@ def migrate_db():
             stars INTEGER NOT NULL, paid_at INTEGER NOT NULL)""")
         db.execute("""CREATE TABLE IF NOT EXISTS trial_reservations(
             owner_id INTEGER PRIMARY KEY, query_id TEXT, until_ts INTEGER)""")
+        db.execute("CREATE INDEX IF NOT EXISTS charges_owner ON charges(owner_id)")
+        db.execute("""CREATE TABLE IF NOT EXISTS acquisition(
+            owner_id INTEGER PRIMARY KEY, source TEXT NOT NULL,
+            started INTEGER NOT NULL, connected INTEGER)""")
         schema = """CREATE TABLE messages(
           owner_id INTEGER NOT NULL,chat_id INTEGER NOT NULL,message_id INTEGER NOT NULL,
           user_id INTEGER,username TEXT,date TEXT,text TEXT,media_type TEXT,file_path TEXT,
@@ -221,6 +225,9 @@ def upsert_conn(conn_id, owner_id, user_chat_id, enabled):
             int(get_log_own(owner_id)),
         ),
     )
+    if enabled:
+        db.execute("UPDATE acquisition SET connected=? WHERE owner_id=? AND connected IS NULL",
+                   (int(time.time()), owner_id))
     db.commit()
 
 
@@ -733,6 +740,8 @@ def start_inline(bot_username: str):
             [InlineKeyboardButton(text="🎬 Как это работает", callback_data="welcome")],
             [InlineKeyboardButton(text="💎 Подписка", callback_data="sub_menu")],
             *app_rows(),
+            [InlineKeyboardButton(text="↗ Поделиться ботом",
+                url=f"https://t.me/share/url?url=https%3A%2F%2Ft.me%2F{bot_username}%3Fstart%3Dshare")],
             [InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help")],
             [support_button()],
         ]
@@ -935,8 +944,66 @@ async def send_welcome(bot, chat_id, username):
     return await send_card(bot, chat_id, username, caption, kb)
 
 
+SOURCES = {
+    "ig": "Instagram", "yt": "YouTube", "share": "Поделились",
+    "partner01": "Партнёр 01", "partner02": "Партнёр 02",
+    "partner03": "Партнёр 03", "radar": "Product Radar",
+    "catalog": "Каталоги",
+    "direct": "Без метки",
+}
+
+
+def track_first_start(uid, text):
+    if uid == ADMIN_ID:
+        return
+    args = (text or "").split()
+    source = args[1] if len(args) == 2 and args[1] in SOURCES else "direct"
+    with db:
+        db.execute("""
+            INSERT INTO acquisition(owner_id, source, started)
+            SELECT ?, ?, ?
+            WHERE NOT EXISTS (SELECT 1 FROM connections WHERE owner_id=?)
+              AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE owner_id=?)
+              AND NOT EXISTS (SELECT 1 FROM charges WHERE owner_id=?)
+            ON CONFLICT(owner_id) DO NOTHING
+        """, (uid, source, int(time.time()), uid, uid, uid))
+
+
+def acquisition_report():
+    return db.execute("""
+        WITH payments AS (
+            SELECT owner_id, SUM(stars) stars FROM charges GROUP BY owner_id
+        )
+        SELECT a.source, COUNT(*) starts, COUNT(a.connected) connected,
+               COUNT(p.owner_id) buyers, COALESCE(SUM(p.stars),0) stars
+        FROM acquisition a LEFT JOIN payments p ON p.owner_id=a.owner_id
+        GROUP BY a.source ORDER BY buyers DESC, connected DESC, starts DESC
+    """).fetchall()
+
+
+@dp.message(Command("traffic"))
+async def cmd_traffic(msg: Message, bot: Bot):
+    if not ADMIN_ID or msg.from_user.id != ADMIN_ID:
+        return
+    lines = ["📊 С установки обновления", "Старты / подключились / покупатели / ⭐"]
+    for row in acquisition_report():
+        lines.append(f"{SOURCES[row['source']]} — {row['starts']} / {row['connected']} / {row['buyers']} / {row['stars']}")
+    if len(lines) == 2:
+        lines.append("Новых запусков пока нет.")
+    name = (await bot.me()).username
+    lines.append("\\nСсылки для размещений")
+    for code, label in SOURCES.items():
+        if code != "direct":
+            lines.append(f"{label} → https://t.me/{name}?start={code}")
+    await msg.answer("\\n".join(lines), disable_web_page_preview=True)
+
+
 @dp.message(Command("start"))
 async def cmd_start(msg: Message, bot: Bot):
+    try:
+        track_first_start(msg.from_user.id, msg.text)
+    except sqlite3.Error as exc:
+        print("Attribution unavailable", type(exc).__name__)
     await send_welcome(bot, msg.chat.id, (await bot.me()).username)
     await msg.answer("Управление журналом — /menu", reply_markup=bottom_menu())
 
@@ -1682,6 +1749,7 @@ async def set_commands(bot: Bot):
 
     if ADMIN_ID:
         admin_cmds = public_cmds + [
+            BotCommand(command="traffic", description="Источники новых пользователей"),
             BotCommand(command="stats", description="Статистика (админ)"),
             BotCommand(command="users", description="Пользователи (админ)"),
             BotCommand(command="grant", description="Выдать подписку (админ)"),
