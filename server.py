@@ -117,7 +117,7 @@ def create_app(bot, core):
             for k, v in core.PLANS.items()
             if core.can_buy(uid, k)
         ]
-        name = {"admin": "Админ-доступ", "manual": "Вручную"}.get(
+        name = {"admin": "Админ-доступ", "manual": "Вручную", "bonus": "За приглашение"}.get(
             plan, core.PLANS.get(plan, ("Без тарифа",))[0]
         )
         return web.json_response(

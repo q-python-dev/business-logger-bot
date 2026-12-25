@@ -46,6 +46,7 @@ TRIAL_DAYS = 7
 MONTH_DAYS = 30
 HALF_DAYS = 180
 YEAR_DAYS = 365
+REFERRAL_DAYS = {"month": 7, "half": 14, "year": 30}
 PLANS = {
     "trial": ("Пробный", TRIAL_DAYS, PRICE_TRIAL_STARS),
     "month": ("Месяц", MONTH_DAYS, PRICE_MONTH_STARS),
@@ -140,6 +141,13 @@ def migrate_db():
         db.execute("""CREATE TABLE IF NOT EXISTS acquisition(
             owner_id INTEGER PRIMARY KEY, source TEXT NOT NULL,
             started INTEGER NOT NULL, connected INTEGER)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS invite_codes(
+            owner_id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS referrals(
+            invitee INTEGER PRIMARY KEY, inviter INTEGER NOT NULL,
+            charge_id TEXT UNIQUE, days INTEGER NOT NULL DEFAULT 0,
+            rewarded_at INTEGER, CHECK(inviter <> invitee))""")
+        db.execute("CREATE INDEX IF NOT EXISTS referrals_inviter ON referrals(inviter)")
         schema = """CREATE TABLE messages(
           owner_id INTEGER NOT NULL,chat_id INTEGER NOT NULL,message_id INTEGER NOT NULL,
           user_id INTEGER,username TEXT,date TEXT,text TEXT,media_type TEXT,file_path TEXT,
@@ -305,8 +313,8 @@ def activate_sub(owner_id, plan, days, is_trial=False, *, commit=True):
         except Exception:
             pass
     new_exp = base + timedelta(days=days)
-    # As in the original database, any activation closes the introductory offer.
-    trial_used = 1
+    # A standalone referral bonus does not consume an unused trial.
+    trial_used = (row["trial_used"] if row else 0) if plan == "bonus" else 1
     db.execute(
         """
     INSERT INTO subscriptions (owner_id, plan, expires_at, trial_used, created_at)
@@ -721,7 +729,24 @@ def bottom_menu():
     )
 
 
-def start_inline(bot_username: str):
+def invite_payload(uid):
+    if not uid or uid <= 0 or uid == ADMIN_ID:
+        return "share"
+    with db:
+        db.execute("INSERT INTO invite_codes VALUES(?,?) ON CONFLICT(owner_id) DO NOTHING",
+                   (uid, uuid.uuid4().hex))
+        code = db.execute("SELECT code FROM invite_codes WHERE owner_id=?", (uid,)).fetchone()[0]
+    return "ref_" + code
+
+
+def share_button(username, payload):
+    return InlineKeyboardButton(
+        text="↗ Поделиться ботом",
+        url=f"https://t.me/share/url?url=https%3A%2F%2Ft.me%2F{username}%3Fstart%3D{payload}",
+    )
+
+
+def start_inline(bot_username: str, owner_id=None):
     try:
         from aiogram.types import CopyTextButton
 
@@ -740,8 +765,7 @@ def start_inline(bot_username: str):
             [InlineKeyboardButton(text="🎬 Как это работает", callback_data="welcome")],
             [InlineKeyboardButton(text="💎 Подписка", callback_data="sub_menu")],
             *app_rows(),
-            [InlineKeyboardButton(text="↗ Поделиться ботом",
-                url=f"https://t.me/share/url?url=https%3A%2F%2Ft.me%2F{bot_username}%3Fstart%3Dshare")],
+            [share_button(bot_username, invite_payload(owner_id))],
             [InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help")],
             [support_button()],
         ]
@@ -768,6 +792,7 @@ def menu_inline(owner_id: int):
             [InlineKeyboardButton(text=toggle_label, callback_data="toggle_log_own")],
             [InlineKeyboardButton(text=sub_label, callback_data="sub_menu")],
             *app_rows("📱 Приложение"),
+            [InlineKeyboardButton(text="🎁 Пригласить друзей", callback_data="invite")],
             [InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help")],
             [InlineKeyboardButton(text="🧹 Очистить базу", callback_data="menu_clear")],
             [support_button()],
@@ -925,7 +950,7 @@ async def send_welcome(bot, chat_id, username):
         USP
         + "\n\n📖 Подключите бота в «Автоматизации чатов».\n💎 Для одноразового медиа ответьте на него до открытия. Нужна подписка.\n\nСохраняйте с согласия собеседника. Доступность файлов зависит от Telegram."
     )
-    kb = start_inline(username)
+    kb = start_inline(username, chat_id)
     path = ROOT / WELCOME_VIDEO_PATH
     sources = [WELCOME_VIDEO_URL] if WELCOME_VIDEO_URL else []
     if path.is_file():
@@ -958,8 +983,15 @@ def track_first_start(uid, text):
         return
     args = (text or "").split()
     source = args[1] if len(args) == 2 and args[1] in SOURCES else "direct"
+    inviter = None
+    if len(args) == 2 and args[1].startswith("ref_"):
+        row = db.execute("SELECT owner_id FROM invite_codes WHERE code=?",
+                         (args[1][4:],)).fetchone()
+        if row and row[0] not in (uid, ADMIN_ID):
+            inviter = row[0]
+            source = "share"
     with db:
-        db.execute("""
+        registration = db.execute("""
             INSERT INTO acquisition(owner_id, source, started)
             SELECT ?, ?, ?
             WHERE NOT EXISTS (SELECT 1 FROM connections WHERE owner_id=?)
@@ -967,6 +999,62 @@ def track_first_start(uid, text):
               AND NOT EXISTS (SELECT 1 FROM charges WHERE owner_id=?)
             ON CONFLICT(owner_id) DO NOTHING
         """, (uid, source, int(time.time()), uid, uid, uid))
+        if registration.rowcount == 1 and inviter is not None:
+            db.execute("INSERT INTO referrals(invitee, inviter) VALUES(?,?)", (uid, inviter))
+
+
+def reward_inviter(uid, plan, charge_id):
+    """Called only inside the successful payment transaction."""
+    days = REFERRAL_DAYS.get(plan)
+    if not days or uid == ADMIN_ID:
+        return
+    row = db.execute("SELECT inviter FROM referrals WHERE invitee=? AND charge_id IS NULL",
+                     (uid,)).fetchone()
+    if not row:
+        return
+    inviter = row[0]
+    db.execute("UPDATE referrals SET charge_id=?, days=?, rewarded_at=? WHERE invitee=?",
+               (charge_id, days, int(time.time()), uid))
+    if inviter == ADMIN_ID:
+        db.execute("UPDATE referrals SET days=0 WHERE invitee=?", (uid,))
+        return
+    current = get_sub(inviter)
+    label = current["plan"] if has_active_sub(inviter) else "bonus"
+    activate_sub(inviter, label, days, commit=False)
+
+
+async def show_invites(bot, uid):
+    username = (await bot.me()).username
+    payload = invite_payload(uid)
+    count, days = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(days),0) FROM referrals WHERE inviter=?", (uid,)
+    ).fetchone()
+    terms = (
+        "У администратора бессрочный доступ. Переходы по общей ссылке видны в /traffic."
+        if uid == ADMIN_ID else
+        "Друг должен впервые запустить бота по твоей ссылке. "
+        "За его первую покупку основного тарифа получишь дни подписки.\n\n"
+        "Месяц — +7 дней · Полгода — +14 дней · Год — +30 дней\n"
+        "За пробный тариф и повторные покупки дни не начисляются.\n\n"
+        f"Новых пользователей — {count} · Начислено дней — {days}"
+    )
+    await bot.send_message(
+        uid, f"🎁 Пригласить друзей\n\n{terms}\n\nhttps://t.me/{username}?start={payload}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[share_button(username, payload)]]),
+    )
+
+
+@dp.message(Command("invite"))
+async def cmd_invite(msg: Message, bot: Bot):
+    if msg.chat.type == "private":
+        await show_invites(bot, msg.from_user.id)
+
+
+@dp.callback_query(F.data == "invite")
+async def cb_invite(cb: CallbackQuery, bot: Bot):
+    await cb.answer()
+    if cb.message and cb.message.chat.type == "private":
+        await show_invites(bot, cb.from_user.id)
 
 
 def acquisition_report():
@@ -1001,7 +1089,8 @@ async def cmd_traffic(msg: Message, bot: Bot):
 @dp.message(Command("start"))
 async def cmd_start(msg: Message, bot: Bot):
     try:
-        track_first_start(msg.from_user.id, msg.text)
+        if msg.chat.type == "private":
+            track_first_start(msg.from_user.id, msg.text)
     except sqlite3.Error as exc:
         print("Attribution unavailable", type(exc).__name__)
     await send_welcome(bot, msg.chat.id, (await bot.me()).username)
@@ -1359,6 +1448,7 @@ async def on_payment(msg: Message, bot: Bot):
             )
         else:
             exp = activate_sub(uid, plan, PLANS[plan][1], plan == "trial", commit=False)
+            reward_inviter(uid, plan, sp.telegram_payment_charge_id)
             db.execute("DELETE FROM trial_reservations WHERE owner_id=?", (uid,))
     if duplicate_trial:
         try:
