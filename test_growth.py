@@ -60,3 +60,64 @@ class Growth(unittest.IsolatedAsyncioTestCase):
         await m.cmd_traffic(msg,bot)
         self.assertIn("Ultra_Modex_bot?start=share",msg.answer.call_args.args[0])
         self.assertIn("start%3Dshare",str(m.start_inline("Ultra_Modex_bot")))
+
+    async def pay(self, uid, plan, charge):
+        payment = SimpleNamespace(
+            invoice_payload=f"{plan}:{uid}", currency="XTR",
+            total_amount=m.PLANS[plan][2], telegram_payment_charge_id=charge,
+        )
+        msg = SimpleNamespace(from_user=SimpleNamespace(id=uid),
+                              successful_payment=payment, answer=AsyncMock())
+        await m.on_payment(msg, AsyncMock())
+
+    def test_only_first_start(self):
+        token = m.invite_payload(901)
+        self.assertEqual(token, m.invite_payload(901))
+        self.assertIn(token, str(m.start_inline("Ultra_Modex_bot", 901)))
+        self.assertEqual(m.invite_payload(77), "share")
+        m.track_first_start(902, "/start yt")
+        m.upsert_conn("existing", 903, 903, True)
+        for uid in (901, 902, 903, 77):
+            m.track_first_start(uid, "/start " + token)
+        m.track_first_start(904, "/start ref_invalid")
+        m.track_first_start(905, "/start " + token)
+        m.track_first_start(905, "/start " + m.invite_payload(906))
+        rows = m.db.execute("SELECT invitee, inviter FROM referrals")
+        self.assertEqual(list(map(tuple, rows)), [(905, 901)])
+
+    async def test_trial_then_payment(self):
+        m.track_first_start(902, "/start " + m.invite_payload(901))
+        await self.pay(902, "trial", "trial1")
+        self.assertIsNone(m.get_sub(901))
+        await self.pay(902, "month", "paid1")
+        bonus = m.get_sub(901)
+        self.assertEqual((bonus["plan"], bonus["trial_used"]), ("bonus", 0))
+        self.assertTrue(m.has_active_sub(901))
+        await self.pay(902, "month", "paid1")
+        await self.pay(902, "year", "paid2")
+        self.assertEqual(m.get_sub(901)["expires_at"], bonus["expires_at"])
+        self.assertEqual(m.db.execute("SELECT days FROM referrals").fetchone()[0], 7)
+        self.assertEqual(m.acquisition_report()[0]["source"], "share")
+
+    async def test_add_to_active_plan(self):
+        expiry = m.activate_sub(901, "month", 30)
+        for uid, plan in [(902, "half"), (903, "year")]:
+            m.track_first_start(uid, "/start " + m.invite_payload(901))
+            await self.pay(uid, plan, str(uid))
+        sub = m.get_sub(901)
+        self.assertEqual(sub["plan"], "month")
+        self.assertAlmostEqual((m.datetime.fromisoformat(sub["expires_at"]) - expiry).total_seconds(),
+                               44 * 86400, delta=1)
+        bot = AsyncMock()
+        bot.me.return_value = SimpleNamespace(username="Ultra_Modex_bot")
+        await m.show_invites(bot, 901)
+        self.assertIn("Начислено дней — 44", bot.send_message.call_args.args[1])
+
+    async def test_payment_rollback(self):
+        m.track_first_start(902, "/start " + m.invite_payload(901))
+        with patch.object(m, "reward_inviter", side_effect=m.sqlite3.Error):
+            with self.assertRaises(m.sqlite3.Error):
+                await self.pay(902, "month", "retry")
+        self.assertIsNone(m.get_sub(902))
+        await self.pay(902, "month", "retry")
+        self.assertTrue(m.has_active_sub(901))
