@@ -46,6 +46,7 @@ TRIAL_DAYS = 7
 MONTH_DAYS = 30
 HALF_DAYS = 180
 YEAR_DAYS = 365
+CONNECTION_BONUS_DAYS = 3
 REFERRAL_DAYS = {"month": 7, "half": 14, "year": 30}
 PLANS = {
     "trial": ("Пробный", TRIAL_DAYS, PRICE_TRIAL_STARS),
@@ -148,6 +149,9 @@ def migrate_db():
             charge_id TEXT UNIQUE, days INTEGER NOT NULL DEFAULT 0,
             rewarded_at INTEGER, CHECK(inviter <> invitee))""")
         db.execute("CREATE INDEX IF NOT EXISTS referrals_inviter ON referrals(inviter)")
+        db.execute("""CREATE TABLE IF NOT EXISTS referral_connections(
+            invitee INTEGER PRIMARY KEY REFERENCES referrals(invitee),
+            days INTEGER NOT NULL CHECK(days > 0), rewarded_at INTEGER NOT NULL)""")
         schema = """CREATE TABLE messages(
           owner_id INTEGER NOT NULL,chat_id INTEGER NOT NULL,message_id INTEGER NOT NULL,
           user_id INTEGER,username TEXT,date TEXT,text TEXT,media_type TEXT,file_path TEXT,
@@ -215,28 +219,33 @@ def media_type_ru(mtype: str) -> str:
 
 
 def upsert_conn(conn_id, owner_id, user_chat_id, enabled):
-    db.execute(
-        """
-    INSERT INTO connections (conn_id, owner_id, user_chat_id, enabled, created_at, log_own)
-    VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(conn_id) DO UPDATE SET
-        owner_id=excluded.owner_id,
-        user_chat_id=COALESCE(excluded.user_chat_id, connections.user_chat_id),
-        enabled=excluded.enabled
-    """,
-        (
-            conn_id,
-            owner_id,
-            user_chat_id,
-            int(enabled),
-            datetime.now().isoformat(timespec="seconds"),
-            int(get_log_own(owner_id)),
-        ),
-    )
-    if enabled:
-        db.execute("UPDATE acquisition SET connected=? WHERE owner_id=? AND connected IS NULL",
-                   (int(time.time()), owner_id))
-    db.commit()
+    with db:
+        db.execute(
+            """
+        INSERT INTO connections (conn_id, owner_id, user_chat_id, enabled, created_at, log_own)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(conn_id) DO UPDATE SET
+            owner_id=excluded.owner_id,
+            user_chat_id=COALESCE(excluded.user_chat_id, connections.user_chat_id),
+            enabled=excluded.enabled
+        """,
+            (
+                conn_id,
+                owner_id,
+                user_chat_id,
+                int(enabled),
+                datetime.now().isoformat(timespec="seconds"),
+                int(get_log_own(owner_id)),
+            ),
+        )
+        if enabled:
+            now = int(time.time())
+            first = db.execute(
+                "UPDATE acquisition SET connected=? WHERE owner_id=? AND connected IS NULL",
+                (now, owner_id),
+            )
+            if first.rowcount == 1 and owner_id != ADMIN_ID:
+                reward_connection(owner_id, now)
 
 
 def get_conn(conn_id):
@@ -1003,6 +1012,26 @@ def track_first_start(uid, text):
             db.execute("INSERT INTO referrals(invitee, inviter) VALUES(?,?)", (uid, inviter))
 
 
+def extend_inviter(inviter, days):
+    current = get_sub(inviter)
+    label = current["plan"] if has_active_sub(inviter) else "bonus"
+    activate_sub(inviter, label, days, commit=False)
+
+
+def reward_connection(uid, now):
+    """Run in the same transaction as the first enabled connection."""
+    row = db.execute("SELECT inviter FROM referrals WHERE invitee=?", (uid,)).fetchone()
+    if not row or row[0] in (uid, ADMIN_ID):
+        return
+    awarded = db.execute(
+        """INSERT INTO referral_connections(invitee, days, rewarded_at)
+           VALUES(?,?,?) ON CONFLICT(invitee) DO NOTHING""",
+        (uid, CONNECTION_BONUS_DAYS, now),
+    )
+    if awarded.rowcount == 1:
+        extend_inviter(row[0], CONNECTION_BONUS_DAYS)
+
+
 def reward_inviter(uid, plan, charge_id):
     """Called only inside the successful payment transaction."""
     days = REFERRAL_DAYS.get(plan)
@@ -1018,25 +1047,27 @@ def reward_inviter(uid, plan, charge_id):
     if inviter == ADMIN_ID:
         db.execute("UPDATE referrals SET days=0 WHERE invitee=?", (uid,))
         return
-    current = get_sub(inviter)
-    label = current["plan"] if has_active_sub(inviter) else "bonus"
-    activate_sub(inviter, label, days, commit=False)
+    extend_inviter(inviter, days)
 
 
 async def show_invites(bot, uid):
     username = (await bot.me()).username
     payload = invite_payload(uid)
-    count, days = db.execute(
-        "SELECT COUNT(*), COALESCE(SUM(days),0) FROM referrals WHERE inviter=?", (uid,)
+    count, connected, days = db.execute(
+        """SELECT COUNT(*), COUNT(c.invitee), COALESCE(SUM(r.days + COALESCE(c.days, 0)), 0)
+           FROM referrals r LEFT JOIN referral_connections c ON c.invitee=r.invitee
+           WHERE r.inviter=?""", (uid,)
     ).fetchone()
     terms = (
         "У администратора бессрочный доступ. Переходы по общей ссылке видны в /traffic."
         if uid == ADMIN_ID else
         "Друг должен впервые запустить бота по твоей ссылке. "
-        "За его первую покупку основного тарифа получишь дни подписки.\n\n"
+        f"Как только он подключит бота к аккаунту в Telegram Business, "
+        f"ты получишь +{CONNECTION_BONUS_DAYS} дня подписки без покупки. Один раз за друга.\n\n"
+        "Дополнительно за его первую покупку основного тарифа\n"
         "Месяц — +7 дней · Полгода — +14 дней · Год — +30 дней\n"
         "За пробный тариф и повторные покупки дни не начисляются.\n\n"
-        f"Новых пользователей — {count} · Начислено дней — {days}"
+        f"Новых пользователей — {count}\nБонусов за подключение — {connected}\nНачислено дней — {days}"
     )
     await bot.send_message(
         uid, f"🎁 Пригласить друзей\n\n{terms}\n\nhttps://t.me/{username}?start={payload}",
@@ -1828,6 +1859,7 @@ async def set_commands(bot: Bot):
     public_cmds = [
         BotCommand(command="start", description="Запуск и инструкция"),
         BotCommand(command="menu", description="Главное меню"),
+        BotCommand(command="invite", description="Пригласить друзей"),
         BotCommand(command="subscribe", description="Подписка"),
     ]
 
