@@ -1,17 +1,36 @@
 import asyncio
 import html
 import os
+import re
 import sqlite3
+import sys
+import time
+import uuid
 from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
-from aiogram.types import (BusinessConnection, BusinessMessagesDeleted,
-                           CallbackQuery, FSInputFile, InlineKeyboardButton,
-                           InlineKeyboardMarkup, KeyboardButton, LabeledPrice,
-                           Message, PreCheckoutQuery, ReplyKeyboardMarkup,
-                           SuccessfulPayment)
+from aiogram.types import (
+    BusinessConnection,
+    BusinessMessagesDeleted,
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    LabeledPrice,
+    Message,
+    PreCheckoutQuery,
+    ReplyKeyboardMarkup,
+    SuccessfulPayment,
+    WebAppInfo,
+)
 from PIL import Image, ImageDraw, ImageFont
+
+from server import start_server
 
 # ==========================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
@@ -27,19 +46,34 @@ TRIAL_DAYS = 7
 MONTH_DAYS = 30
 HALF_DAYS = 180
 YEAR_DAYS = 365
-# ==========================================
-
-_data_root = os.getenv("DATA_DIR")
-if not _data_root:
-    if os.path.isdir("/app/data") and os.access("/app/data", os.W_OK):
-        _data_root = "/app/data"
-    else:
-        _data_root = "."
+PLANS = {
+    "trial": ("Пробный", TRIAL_DAYS, PRICE_TRIAL_STARS),
+    "month": ("Месяц", MONTH_DAYS, PRICE_MONTH_STARS),
+    "half": ("Полгода", HALF_DAYS, PRICE_HALF_STARS),
+    "year": ("Год", YEAR_DAYS, PRICE_YEAR_STARS),
+}
+ROOT = Path(__file__).resolve().parent
+WELCOME_VIDEO_PATH = "welcome.mp4"
+WELCOME_VIDEO_URL = os.getenv("WELCOME_VIDEO_URL", "")
+WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip().rstrip("/")
+if WEBAPP_URL:
+    url = urlsplit(WEBAPP_URL)
+    if (
+        url.scheme != "https"
+        or not url.hostname
+        or url.username
+        or url.query
+        or url.fragment
+        or url.path
+    ):
+        raise ValueError("WEBAPP_URL должен содержать HTTPS-домен без пути")
+PORT = int(os.getenv("PORT", "8080"))
+_data_root = os.getenv("DATA_DIR") or "/app/data"
 
 DB_PATH = os.path.join(_data_root, "business_log.db")
 MEDIA_DIR = os.path.join(_data_root, "media")
 CARDS_DIR = os.path.join(_data_root, "cards")
-FONTS_DIR = "fonts"
+FONTS_DIR = str(ROOT / "fonts")
 
 os.makedirs(MEDIA_DIR, exist_ok=True)
 os.makedirs(CARDS_DIR, exist_ok=True)
@@ -73,56 +107,76 @@ db.commit()
 
 
 def migrate_db():
-    row = db.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'"
-    ).fetchone()
-    if not row:
-        db.execute("""
-        CREATE TABLE messages (
-            owner_id INTEGER NOT NULL,
-            chat_id INTEGER NOT NULL,
-            message_id INTEGER NOT NULL,
-            user_id INTEGER,
-            username TEXT,
-            date TEXT,
-            text TEXT,
-            media_type TEXT,
-            file_path TEXT,
-            deleted INTEGER DEFAULT 0,
-            PRIMARY KEY (owner_id, chat_id, message_id)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        for table, columns in {
+            "connections": {
+                "log_own": "INTEGER DEFAULT 0",
+                "enabled": "INTEGER DEFAULT 1",
+                "created_at": "TEXT",
+                "user_chat_id": "INTEGER",
+            },
+            "subscriptions": {
+                "trial_used": "INTEGER DEFAULT 0",
+                "created_at": "TEXT",
+                "plan": "TEXT",
+                "expires_at": "TEXT",
+            },
+        }.items():
+            fields = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
+            for key, kind in columns.items():
+                if key not in fields:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {key} {kind}")
+        db.execute(
+            "UPDATE subscriptions SET trial_used=1 WHERE plan='trial' AND COALESCE(trial_used,0)=0"
         )
-        """)
-        db.commit()
-        return
-
-    sql = row["sql"] if isinstance(row, sqlite3.Row) else row[0]
-    if "PRIMARY KEY (owner_id, chat_id, message_id)" not in sql:
-        db.execute("ALTER TABLE messages RENAME TO messages_old")
-        db.execute("""
-        CREATE TABLE messages (
-            owner_id INTEGER NOT NULL,
-            chat_id INTEGER NOT NULL,
-            message_id INTEGER NOT NULL,
-            user_id INTEGER,
-            username TEXT,
-            date TEXT,
-            text TEXT,
-            media_type TEXT,
-            file_path TEXT,
-            deleted INTEGER DEFAULT 0,
-            PRIMARY KEY (owner_id, chat_id, message_id)
-        )
-        """)
-        db.execute("""
-        INSERT OR IGNORE INTO messages
-            (owner_id, chat_id, message_id, user_id, username, date,
-             text, media_type, file_path, deleted)
-        SELECT COALESCE(owner_id, 0), chat_id, message_id, user_id, username, date,
-               text, media_type, file_path, deleted
-        FROM messages_old
-        """)
-        db.execute("DROP TABLE messages_old")
-        db.commit()
+        db.execute("CREATE INDEX IF NOT EXISTS conn_owner ON connections(owner_id)")
+        db.execute("""CREATE TABLE IF NOT EXISTS charges(
+            charge_id TEXT PRIMARY KEY, owner_id INTEGER NOT NULL, plan TEXT NOT NULL,
+            stars INTEGER NOT NULL, paid_at INTEGER NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS trial_reservations(
+            owner_id INTEGER PRIMARY KEY, query_id TEXT, until_ts INTEGER)""")
+        schema = """CREATE TABLE messages(
+          owner_id INTEGER NOT NULL,chat_id INTEGER NOT NULL,message_id INTEGER NOT NULL,
+          user_id INTEGER,username TEXT,date TEXT,text TEXT,media_type TEXT,file_path TEXT,
+          deleted INTEGER DEFAULT 0,PRIMARY KEY(owner_id,chat_id,message_id))"""
+        fields = {r["name"]: r["pk"] for r in db.execute("PRAGMA table_info(messages)")}
+        keys = [k for k in sorted(fields, key=fields.get) if fields[k]]
+        if not fields:
+            db.execute(schema)
+        elif keys != ["owner_id", "chat_id", "message_id"]:
+            if not {"chat_id", "message_id"} <= fields.keys():
+                raise RuntimeError("Неизвестная схема messages")
+            db.execute("ALTER TABLE messages RENAME TO messages_old")
+            db.execute(schema)
+            names = [r["name"] for r in db.execute("PRAGMA table_info(messages)")]
+            expressions = []
+            for name in names:
+                if name in ("owner_id", "deleted"):
+                    expressions.append(f"COALESCE({name},0)" if name in fields else "0")
+                else:
+                    expressions.append(name if name in fields else "NULL")
+            db.execute(
+                "INSERT INTO messages SELECT "
+                + ",".join(expressions)
+                + " FROM messages_old"
+            )
+            db.execute("DROP TABLE messages_old")
+        else:
+            for name in (
+                "user_id",
+                "username",
+                "date",
+                "text",
+                "media_type",
+                "file_path",
+                "deleted",
+            ):
+                if name not in fields:
+                    kind = {"user_id": "INTEGER", "deleted": "INTEGER DEFAULT 0"}.get(
+                        name, "TEXT"
+                    )
+                    db.execute(f"ALTER TABLE messages ADD COLUMN {name} {kind}")
 
 
 migrate_db()
@@ -133,7 +187,7 @@ def esc(s: str) -> str:
 
 
 def trim_caption(s: str, limit: int = 1024) -> str:
-    return s if len(s) <= limit else s[:limit - 3] + "..."
+    return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
 def media_type_ru(mtype: str) -> str:
@@ -149,15 +203,24 @@ def media_type_ru(mtype: str) -> str:
 
 
 def upsert_conn(conn_id, owner_id, user_chat_id, enabled):
-    db.execute("""
-    INSERT INTO connections (conn_id, owner_id, user_chat_id, enabled, created_at)
-    VALUES (?, ?, ?, ?, ?)
+    db.execute(
+        """
+    INSERT INTO connections (conn_id, owner_id, user_chat_id, enabled, created_at, log_own)
+    VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(conn_id) DO UPDATE SET
         owner_id=excluded.owner_id,
         user_chat_id=COALESCE(excluded.user_chat_id, connections.user_chat_id),
         enabled=excluded.enabled
-    """, (conn_id, owner_id, user_chat_id, int(enabled),
-          datetime.now().isoformat(timespec="seconds")))
+    """,
+        (
+            conn_id,
+            owner_id,
+            user_chat_id,
+            int(enabled),
+            datetime.now().isoformat(timespec="seconds"),
+            int(get_log_own(owner_id)),
+        ),
+    )
     db.commit()
 
 
@@ -173,7 +236,7 @@ def get_user_chat(owner_id):
     row = db.execute(
         "SELECT user_chat_id FROM connections WHERE owner_id=? "
         "AND user_chat_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
-        (owner_id,)
+        (owner_id,),
     ).fetchone()
     return row["user_chat_id"] if row else None
 
@@ -186,12 +249,14 @@ def get_log_own(owner_id) -> bool:
 
 
 def set_log_own(owner_id, value: bool):
-    db.execute("UPDATE connections SET log_own=? WHERE owner_id=?",
-               (int(value), owner_id))
+    db.execute(
+        "UPDATE connections SET log_own=? WHERE owner_id=?", (int(value), owner_id)
+    )
     db.commit()
 
 
 # ---------- подписки ----------
+
 
 def get_sub(owner_id):
     return db.execute(
@@ -221,7 +286,7 @@ def is_trial_available(owner_id) -> bool:
     return row["trial_used"] == 0 and not has_active_sub(owner_id)
 
 
-def activate_sub(owner_id, plan, days, is_trial=False):
+def activate_sub(owner_id, plan, days, is_trial=False, *, commit=True):
     row = get_sub(owner_id)
     now = datetime.now()
     base = now
@@ -233,17 +298,27 @@ def activate_sub(owner_id, plan, days, is_trial=False):
         except Exception:
             pass
     new_exp = base + timedelta(days=days)
+    # As in the original database, any activation closes the introductory offer.
     trial_used = 1
-    db.execute("""
+    db.execute(
+        """
     INSERT INTO subscriptions (owner_id, plan, expires_at, trial_used, created_at)
     VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(owner_id) DO UPDATE SET
         plan=excluded.plan,
         expires_at=excluded.expires_at,
         trial_used=excluded.trial_used
-    """, (owner_id, plan, new_exp.isoformat(timespec="seconds"),
-          trial_used, now.isoformat(timespec="seconds")))
-    db.commit()
+    """,
+        (
+            owner_id,
+            plan,
+            new_exp.isoformat(timespec="seconds"),
+            trial_used,
+            now.isoformat(timespec="seconds"),
+        ),
+    )
+    if commit:
+        db.commit()
     return new_exp
 
 
@@ -264,9 +339,11 @@ async def ensure_conn(bot: Bot, conn_id):
         return None
 
 
-def save_msg(owner_id, chat_id, message_id, user_id, username, date,
-             text, mtype, fpath):
-    db.execute("""
+def save_msg(
+    owner_id, chat_id, message_id, user_id, username, date, text, mtype, fpath
+):
+    db.execute(
+        """
     INSERT INTO messages (owner_id, chat_id, message_id, user_id, username,
                           date, text, media_type, file_path)
     VALUES (?,?,?,?,?,?,?,?,?)
@@ -276,29 +353,30 @@ def save_msg(owner_id, chat_id, message_id, user_id, username, date,
         text=excluded.text,
         media_type=COALESCE(excluded.media_type, messages.media_type),
         file_path=COALESCE(excluded.file_path, messages.file_path)
-    """, (owner_id, chat_id, message_id, user_id, username, date,
-          text, mtype, fpath))
+    """,
+        (owner_id, chat_id, message_id, user_id, username, date, text, mtype, fpath),
+    )
     db.commit()
 
 
 def get_msg(owner_id, chat_id, message_id):
     return db.execute(
         "SELECT * FROM messages WHERE owner_id=? AND chat_id=? AND message_id=?",
-        (owner_id, chat_id, message_id)
+        (owner_id, chat_id, message_id),
     ).fetchone()
 
 
 def get_msg_any(chat_id, message_id):
     return db.execute(
         "SELECT * FROM messages WHERE chat_id=? AND message_id=? ORDER BY rowid DESC LIMIT 1",
-        (chat_id, message_id)
+        (chat_id, message_id),
     ).fetchone()
 
 
 def update_text(owner_id, chat_id, message_id, text):
     db.execute(
         "UPDATE messages SET text=? WHERE owner_id=? AND chat_id=? AND message_id=?",
-        (text, owner_id, chat_id, message_id)
+        (text, owner_id, chat_id, message_id),
     )
     db.commit()
 
@@ -306,7 +384,7 @@ def update_text(owner_id, chat_id, message_id, text):
 def mark_deleted(owner_id, chat_id, message_id):
     db.execute(
         "UPDATE messages SET deleted=1 WHERE owner_id=? AND chat_id=? AND message_id=?",
-        (owner_id, chat_id, message_id)
+        (owner_id, chat_id, message_id),
     )
     db.commit()
 
@@ -316,8 +394,7 @@ def stats_for_owner(owner_id):
         "SELECT COUNT(*) AS c FROM messages WHERE owner_id=?", (owner_id,)
     ).fetchone()["c"]
     deleted = db.execute(
-        "SELECT COUNT(*) AS c FROM messages WHERE owner_id=? AND deleted=1",
-        (owner_id,)
+        "SELECT COUNT(*) AS c FROM messages WHERE owner_id=? AND deleted=1", (owner_id,)
     ).fetchone()["c"]
     return total, deleted
 
@@ -352,21 +429,29 @@ def had_file(rec) -> bool:
     return True
 
 
+async def download_atomic(bot, file_id, path):
+    tmp = Path(path + "." + uuid.uuid4().hex + ".part")
+    try:
+        await bot.download(file_id, destination=str(tmp))
+        if tmp.stat().st_size > 0:
+            tmp.replace(path)
+            return path
+    except Exception as exc:
+        print("media download failed", type(exc).__name__)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return None
+
+
 async def download_message_media(bot: Bot, msg: Message, owner_id: int):
     mtype, file_id, ext = detect_media(msg)
     if not mtype or not file_id:
         return mtype, None
     if getattr(msg, "has_protected_content", False):
-        return mtype, None
+        return mtype, PROTECTED_SENTINEL
     filename = f"{owner_id}_{msg.chat.id}_{msg.message_id}_{mtype}{ext}"
     path = os.path.join(MEDIA_DIR, filename)
-    try:
-        await bot.download(file_id, destination=path)
-        if os.path.isfile(path) and os.path.getsize(path) > 0:
-            return mtype, path
-    except Exception as exc:
-        print(f"media download failed ({msg.chat.id}/{msg.message_id}):", exc)
-    return mtype, None
+    return mtype, await download_atomic(bot, file_id, path)
 
 
 def who_label(msg: Message):
@@ -441,29 +526,46 @@ def get_font(size: int, bold: bool = False):
 
 def has_ttf_font() -> bool:
     f = get_font(24, bold=False)
-    return f is not None and hasattr(f, "getbbox")
+    return bool(getattr(f, "path", None))
 
 
 # ---------- рисование инструкции ----------
+
 
 def _draw_digit_fallback(d: ImageDraw.ImageDraw, digit: int, cx: int, cy: int, s: int):
     w = max(4, s // 7)
     if digit == 1:
         d.line((cx, cy - s // 2, cx, cy + s // 2), fill="white", width=w)
         d.line((cx - s // 4, cy - s // 3, cx, cy - s // 2), fill="white", width=w)
-        d.line((cx - s // 3, cy + s // 2, cx + s // 3, cy + s // 2), fill="white", width=w)
+        d.line(
+            (cx - s // 3, cy + s // 2, cx + s // 3, cy + s // 2), fill="white", width=w
+        )
     elif digit == 2:
         r = s // 3
-        d.arc((cx - r, cy - s // 2, cx + r, cy - s // 2 + 2 * r), 180, 0, fill="white", width=w)
+        d.arc(
+            (cx - r, cy - s // 2, cx + r, cy - s // 2 + 2 * r),
+            180,
+            0,
+            fill="white",
+            width=w,
+        )
         d.line((cx + r, cy - s // 6, cx - s // 3, cy + s // 2), fill="white", width=w)
-        d.line((cx - s // 3, cy + s // 2, cx + s // 3, cy + s // 2), fill="white", width=w)
+        d.line(
+            (cx - s // 3, cy + s // 2, cx + s // 3, cy + s // 2), fill="white", width=w
+        )
     elif digit == 3:
         r = s // 3
-        d.arc((cx - r, cy - s // 2, cx + r, cy - s // 10), 270, 110, fill="white", width=w)
-        d.arc((cx - r, cy - s // 10, cx + r, cy + s // 2), 250, 90, fill="white", width=w)
+        d.arc(
+            (cx - r, cy - s // 2, cx + r, cy - s // 10), 270, 110, fill="white", width=w
+        )
+        d.arc(
+            (cx - r, cy - s // 10, cx + r, cy + s // 2), 250, 90, fill="white", width=w
+        )
 
 
-def draw_centered_text(d: ImageDraw.ImageDraw, cx: int, cy: int, txt: str, font, fill: str):
+def draw_centered_text(
+    d: ImageDraw.ImageDraw, cx: int, cy: int, txt: str, font, fill: str
+):
     bbox = d.textbbox((0, 0), txt, font=font)
     tw = bbox[2] - bbox[0]
     th = bbox[3] - bbox[1]
@@ -499,12 +601,20 @@ def _draw_icon(d: ImageDraw.ImageDraw, cx: int, cy: int, kind: str):
         d.line((cx + 32, cy - 34, cx + 60, cy - 34), fill="#111111", width=4)
         d.line((cx + 46, cy - 48, cx + 46, cy - 20), fill="#111111", width=4)
     elif kind == "chats":
-        d.rounded_rectangle((cx - 38, cy - 34, cx + 38, cy + 22), radius=12, outline="#111111", width=5)
-        d.line((cx - 18, cy + 22, cx - 28, cy + 42, cx + 2, cy + 22), fill="#111111", width=5)
+        d.rounded_rectangle(
+            (cx - 38, cy - 34, cx + 38, cy + 22), radius=12, outline="#111111", width=5
+        )
+        d.line(
+            (cx - 18, cy + 22, cx - 28, cy + 42, cx + 2, cy + 22),
+            fill="#111111",
+            width=5,
+        )
         for dx in (-18, 0, 18):
             d.ellipse((cx + dx - 3, cy - 8, cx + dx + 3, cy - 2), fill="#111111")
     else:
-        d.rounded_rectangle((cx - 34, cy - 28, cx + 34, cy + 34), radius=12, outline="#111111", width=5)
+        d.rounded_rectangle(
+            (cx - 34, cy - 28, cx + 34, cy + 34), radius=12, outline="#111111", width=5
+        )
         d.ellipse((cx - 16, cy - 8, cx - 6, cy + 2), fill="#111111")
         d.ellipse((cx + 6, cy - 8, cx + 16, cy + 2), fill="#111111")
         d.line((cx, cy - 28, cx, cy - 44), fill="#111111", width=5)
@@ -514,94 +624,85 @@ def _draw_icon(d: ImageDraw.ImageDraw, cx: int, cy: int, kind: str):
 
 
 def make_instruction_card(out_path: str, bot_username: str):
-    W, H = 900, 920
-    img = Image.new("RGB", (W, H), "#F2F3F5")
+    img = Image.new("RGB", (960, 920))
     d = ImageDraw.Draw(img)
-
-    cards = [
-        (40, 150, "Откройте свой профиль\nи нажмите «Изм.»", "profile"),
-        (220, 150, "Прокрутите вниз\nи найдите «Автоматизация чатов»", "chats"),
-        (400, 150, f"Введите @{bot_username}\nи нажмите «Добавить»", "bot"),
-    ]
-
-    f_text = get_font(32, bold=True)
-    f_num = get_font(52, bold=True)
+    for y in range(920):
+        d.line(
+            (0, y, 960, y),
+            fill=tuple(
+                a + (b - a) * y // 919 for a, b in zip((15, 23, 42), (30, 41, 59))
+            ),
+        )
     font_ok = has_ttf_font()
-    print("CARD: font_ok =", font_ok, "f_num =", f_num)
 
-    for idx, (top, h, text, kind) in enumerate(cards, 1):
-        d.rounded_rectangle((30, top, W - 30, top + h), radius=24,
-                            fill="white", outline="#E5E7EB", width=2)
+    def label(x, y, text, size, color="#14203a", width=580):
+        if not font_ok:
+            return
+        while size > 14 and d.textlength(text, font=get_font(size, True)) > width:
+            size -= 1
+        draw_centered_text(d, x, y, text, get_font(size, True), color)
 
-        cx, cy = 95, top + h // 2
-        r = 42
-        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill="#111111")
-
-        drawn = False
-        if font_ok and f_num is not None:
-            try:
-                draw_centered_text(d, cx, cy, str(idx), f_num, "white")
-                drawn = True
-            except Exception as e:
-                print("digit text draw error:", e)
-        if not drawn:
-            _draw_digit_fallback(d, idx, cx, cy, 50)
-
-        d.line((168, top + 25, 168, top + h - 25), fill="#E5E7EB", width=3)
-
+    label(480, 63, "Подключение Ultra Modex", 44, "white", 850)
+    steps = [
+        ("profile", "Откройте профиль", "Нажмите «Изменить»"),
+        ("chats", "Найдите раздел", "«Автоматизация чатов»"),
+        ("bot", f"@{bot_username}", "Добавьте бота и выберите чаты"),
+    ]
+    for i, (icon, title, desc) in enumerate(steps):
+        cy = 208 + i * 201
+        d.rounded_rectangle((41, cy - 78, 919, cy + 96), 24, fill="#090e20")
+        d.rounded_rectangle((40, cy - 87, 920, cy + 87), 24, fill="white")
+        for dy in range(-52, 53):
+            w = int((52**2 - dy**2) ** 0.5)
+            d.line((126 - w, cy + dy, 126 + w, cy + dy), fill=(92 + dy, 95 - dy, 238))
         if font_ok:
-            lines = []
-            for part in text.split("\n"):
-                lines += _wrap(d, part, f_text, 500)
-            line_h = 42
-            total_h = len(lines) * line_h
-            y = top + (h - total_h) // 2
-            for ln in lines:
-                d.text((195, y), ln, fill="#111111", font=f_text)
-                y += line_h
-
-        _draw_icon(d, 785, cy, kind)
-
-    note_top = 590
-    note_bottom = H - 30
-    d.rounded_rectangle((30, note_top, W - 30, note_bottom), radius=24,
-                        fill="#FFF7E6", outline="#FFE4A8", width=2)
-
-    f_note = get_font(28, bold=True)
-    f_small = get_font(24, bold=False)
+            label(126, cy, str(i + 1), 52, "white")
+        else:
+            _draw_digit_fallback(d, i + 1, 126, cy, 52)
+        _draw_icon(d, 825, cy, icon)
+        label(478, cy - 24, title, 33, width=536)
+        label(478, cy + 25, desc, 28, "#475569", 536)
+    d.rounded_rectangle((40, 732, 920, 878), 24, fill="#ffe28a")
     if font_ok:
-        d.text((60, note_top + 26), "Одноразовые фото / видео / голосовые",
-               fill="#111111", font=f_note)
-        note_lines = [
-            "Не открывайте сообщение.",
-            "Нажмите «Ответить» (reply) на него и отправьте любой текст (например «.»).",
-            "Бот пришлёт файл в чат с собой.",
-        ]
-        y = note_top + 82
-        for ln in note_lines:
-            for wline in _wrap(d, ln, f_small, W - 120):
-                d.text((60, y), wline, fill="#333333", font=f_small)
-                y += 36
+        label(480, 782, "Одноразовое медиа? Ответьте до открытия.", 33, width=834)
+        label(480, 831, "Нужна подписка и доступ к файлу в Telegram.", 26, width=830)
     else:
-        d.text((60, note_top + 26), ". . .", fill="#999999", font=f_small)
-
-    img.save(out_path)
+        draw_centered_text(
+            d, 480, 800, "/help", ImageFont.load_default(size=44), "#111111"
+        )
+    img.save(out_path, format="PNG")
 
 
 def ensure_card(bot_username: str) -> str | None:
-    p = os.path.join(CARDS_DIR, "instruction_v5.png")
+    p = Path(CARDS_DIR) / "instruction_v5.png"
     try:
-        if os.path.exists(p) and os.path.getsize(p) > 0:
-            return p
-        make_instruction_card(p, bot_username)
-        if os.path.exists(p) and os.path.getsize(p) > 0:
-            return p
-    except Exception as e:
-        print("card generation error:", e)
-    return None
+        if (
+            not p.is_file()
+            or not p.stat().st_size
+            or p.stat().st_mtime < Path(__file__).stat().st_mtime
+            or not p.with_suffix(".version").exists()
+            or p.with_suffix(".version").read_text() != bot_username
+        ):
+            tmp = p.with_suffix(".tmp")
+            make_instruction_card(tmp, bot_username)
+            tmp.replace(p)
+            p.with_suffix(".version").write_text(bot_username)
+        return str(p)
+    except Exception as exc:
+        print("card generation error", type(exc).__name__)
+        return None
+
+
+def app_rows(title="📱 Открыть приложение"):
+    if not WEBAPP_URL:
+        return []
+    return [
+        [InlineKeyboardButton(text=title, web_app=WebAppInfo(url=f"{WEBAPP_URL}/app"))]
+    ]
 
 
 # ---------- клавиатуры ----------
+
 
 def support_button() -> InlineKeyboardButton:
     return InlineKeyboardButton(text="🆘 Поддержка", url=SUPPORT_URL)
@@ -609,37 +710,41 @@ def support_button() -> InlineKeyboardButton:
 
 def bottom_menu():
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="Меню")]],
-        resize_keyboard=True
+        keyboard=[[KeyboardButton(text="Меню")]], resize_keyboard=True
     )
 
 
 def start_inline(bot_username: str):
     try:
         from aiogram.types import CopyTextButton
+
         copy_btn = InlineKeyboardButton(
             text=f"Скопировать @{bot_username}",
-            copy_text=CopyTextButton(text=f"@{bot_username}")
+            copy_text=CopyTextButton(text=f"@{bot_username}"),
         )
     except Exception as e:
         print("CopyTextButton недоступен, fallback на callback:", e)
         copy_btn = InlineKeyboardButton(
-            text=f"Скопировать @{bot_username}",
-            callback_data="copy_username"
+            text=f"Скопировать @{bot_username}", callback_data="copy_username"
         )
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [copy_btn],
-        [InlineKeyboardButton(text="💎 Подписка", callback_data="sub_menu")],
-        [InlineKeyboardButton(text="Подробная инструкция",
-                              callback_data="full_help")],
-        [support_button()],
-    ])
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [copy_btn],
+            [InlineKeyboardButton(text="🎬 Как это работает", callback_data="welcome")],
+            [InlineKeyboardButton(text="💎 Подписка", callback_data="sub_menu")],
+            *app_rows(),
+            [InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help")],
+            [support_button()],
+        ]
+    )
 
 
 def skip_inline():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Пропустить", callback_data="skip_msg")]
-    ])
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Пропустить", callback_data="skip_msg")]
+        ]
+    )
 
 
 def menu_inline(owner_id: int):
@@ -647,102 +752,199 @@ def menu_inline(owner_id: int):
     toggle_label = f"⚙️ Логировать мои действия: {'ВКЛ' if log_own else 'ВЫКЛ'}"
     sub = has_active_sub(owner_id)
     sub_label = "💎 Подписка: активна" if sub else "💎 Подписка: нет"
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📊 Статус", callback_data="menu_status")],
-        [InlineKeyboardButton(text="🕘 Последние логи", callback_data="menu_last")],
-        [InlineKeyboardButton(text=toggle_label, callback_data="toggle_log_own")],
-        [InlineKeyboardButton(text=sub_label, callback_data="sub_menu")],
-        [InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help")],
-        [InlineKeyboardButton(text="🧹 Очистить мою базу", callback_data="menu_clear")],
-        [support_button()],
-    ])
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📊 Статус", callback_data="menu_status")],
+            [InlineKeyboardButton(text="🕘 Последние логи", callback_data="menu_last")],
+            [InlineKeyboardButton(text=toggle_label, callback_data="toggle_log_own")],
+            [InlineKeyboardButton(text=sub_label, callback_data="sub_menu")],
+            *app_rows("📱 Приложение"),
+            [InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help")],
+            [InlineKeyboardButton(text="🧹 Очистить базу", callback_data="menu_clear")],
+            [support_button()],
+        ]
+    )
 
 
 def help_inline():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [support_button()],
-    ])
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [support_button()],
+        ]
+    )
 
 
 def sub_lock_inline():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💎 Оформить подписку", callback_data="sub_menu")],
-    ])
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="💎 Оформить подписку", callback_data="sub_menu"
+                )
+            ],
+        ]
+    )
 
 
 dp = Dispatcher()
+dp.message.filter(F.chat.type == "private")
+dp.callback_query.filter(F.message.chat.type == "private")
 
 
-async def send_log(bot: Bot, chat_id: int, header: str, body_html: str,
-                   media_path: str | None = None, mtype: str | None = None,
-                   with_skip: bool = False):
+# Serialise updates for a connection without delaying another user's checkout.
+_business_locks = [asyncio.Lock() for _ in range(256)]
+
+
+async def ordered_business(handler, event, data):
+    key = getattr(event, "business_connection_id", None) or event.id
+    async with _business_locks[hash(key) % len(_business_locks)]:
+        return await handler(event, data)
+
+
+for observer in (
+    dp.business_connection,
+    dp.business_message,
+    dp.edited_business_message,
+    dp.deleted_business_messages,
+):
+    observer.outer_middleware(ordered_business)
+
+
+async def send_long(bot, chat_id, text, kb=None):
+    if len(text) <= 4000:
+        return await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
+    plain = html.unescape(re.sub(r"<[^>]*>", "", text))
+    for pos in range(0, len(plain), 3800):
+        await bot.send_message(
+            chat_id, plain[pos : pos + 3800], reply_markup=kb if pos == 0 else None
+        )
+
+
+async def send_log(
+    bot: Bot,
+    chat_id: int,
+    header: str,
+    body_html: str,
+    media_path: str | None = None,
+    mtype: str | None = None,
+    with_skip: bool = False,
+):
     kb = skip_inline() if with_skip else None
     text = f"<b>{header}</b>\n\n{body_html}" if body_html else f"<b>{header}</b>"
 
-    if media_path and os.path.exists(media_path):
+    if media_path and media_path != PROTECTED_SENTINEL and os.path.isfile(media_path):
+        if len(text) > 1024 and mtype != "video_note":
+            await send_long(bot, chat_id, text, kb)
+            text = ""
+            kb = None
         cap = trim_caption(text)
         if mtype == "photo":
-            await bot.send_photo(chat_id, FSInputFile(media_path), caption=cap,
-                                 parse_mode="HTML", reply_markup=kb)
+            await bot.send_photo(
+                chat_id,
+                FSInputFile(media_path),
+                caption=cap,
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
             return
         if mtype == "video_note":
             await bot.send_video_note(chat_id, FSInputFile(media_path))
             if text:
-                await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
+                await send_long(bot, chat_id, text, kb)
             return
         if mtype == "video":
-            await bot.send_video(chat_id, FSInputFile(media_path), caption=cap,
-                                 parse_mode="HTML", reply_markup=kb)
+            await bot.send_video(
+                chat_id,
+                FSInputFile(media_path),
+                caption=cap,
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
             return
         if mtype == "animation":
-            await bot.send_animation(chat_id, FSInputFile(media_path), caption=cap,
-                                     parse_mode="HTML", reply_markup=kb)
+            await bot.send_animation(
+                chat_id,
+                FSInputFile(media_path),
+                caption=cap,
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
             return
         if mtype == "voice":
-            await bot.send_voice(chat_id, FSInputFile(media_path), caption=cap,
-                                 parse_mode="HTML", reply_markup=kb)
+            await bot.send_voice(
+                chat_id,
+                FSInputFile(media_path),
+                caption=cap,
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
             return
         if mtype == "document":
-            await bot.send_document(chat_id, FSInputFile(media_path), caption=cap,
-                                    parse_mode="HTML", reply_markup=kb)
+            await bot.send_document(
+                chat_id,
+                FSInputFile(media_path),
+                caption=cap,
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
             return
 
-    await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
+    await send_long(bot, chat_id, text, kb)
+
+
+USP = "<b>Сохраняю удалённые, изменённые и одноразовые сообщения</b>"
+
+
+async def send_card(bot, chat_id, username, caption, kb):
+    card = ensure_card(username)
+    if card:
+        try:
+            return await bot.send_photo(
+                chat_id,
+                FSInputFile(card),
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+        except (TelegramAPIError, OSError, TimeoutError):
+            pass
+    return await bot.send_message(chat_id, caption, parse_mode="HTML", reply_markup=kb)
+
+
+async def send_welcome(bot, chat_id, username):
+    caption = (
+        USP
+        + "\n\n📖 Подключите бота в «Автоматизации чатов».\n💎 Для одноразового медиа ответьте на него до открытия. Нужна подписка.\n\nСохраняйте с согласия собеседника. Доступность файлов зависит от Telegram."
+    )
+    kb = start_inline(username)
+    path = ROOT / WELCOME_VIDEO_PATH
+    sources = [WELCOME_VIDEO_URL] if WELCOME_VIDEO_URL else []
+    if path.is_file():
+        sources.append(FSInputFile(path))
+    for source in sources:
+        try:
+            return await bot.send_animation(
+                chat_id,
+                animation=source,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+        except (TelegramAPIError, OSError, TimeoutError) as exc:
+            print("welcome failed", type(exc).__name__)
+    return await send_card(bot, chat_id, username, caption, kb)
 
 
 @dp.message(Command("start"))
 async def cmd_start(msg: Message, bot: Bot):
-    if msg.chat.type != "private":
-        return
-    me = await bot.get_me()
-    card = ensure_card(me.username)
+    await send_welcome(bot, msg.chat.id, (await bot.me()).username)
+    await msg.answer("Управление журналом — /menu", reply_markup=bottom_menu())
 
-    caption = (
-        "<b>Подключите бота к аккаунту</b>, чтобы он помогал в переписке "
-        "в нужный момент.\n\n"
-        "Одноразовые: не открывайте сообщение, ответьте на него reply — "
-        "бот пришлёт файл (по подписке).\n\n"
-        "По вопросам — @flygods"
-    )
 
-    if card:
-        try:
-            await msg.answer_photo(
-                FSInputFile(card),
-                caption=caption,
-                parse_mode="HTML",
-                reply_markup=start_inline(me.username)
-            )
-        except Exception as e:
-            print("send instruction photo error:", e)
-            await msg.answer(caption, parse_mode="HTML",
-                             reply_markup=start_inline(me.username))
-    else:
-        await msg.answer(caption, parse_mode="HTML",
-                         reply_markup=start_inline(me.username))
-
-    await msg.answer("Готово! Кнопка «Меню» всегда внизу.",
-                     reply_markup=bottom_menu())
+@dp.callback_query(F.data == "welcome")
+async def replay(cb: CallbackQuery, bot: Bot):
+    await cb.answer()
+    await send_welcome(bot, cb.message.chat.id, (await bot.me()).username)
 
 
 @dp.callback_query(F.data == "copy_username")
@@ -752,26 +954,28 @@ async def cb_copy_username(cb: CallbackQuery, bot: Bot):
     await cb.answer("Нажми на юзернейм выше, чтобы скопировать")
 
 
-@dp.callback_query(F.data == "full_help")
-async def cb_full_help(cb: CallbackQuery):
-    await cb.message.answer(
-        "<b>Как подключить:</b>\n"
-        "1. Откройте профиль → «Изм.» (карандаш).\n"
-        "2. Пролистайте вниз до «Автоматизация чатов».\n"
-        "3. Введите юзернейм бота и нажмите «Добавить».\n"
-        "4. Выберите «Все личные чаты, кроме…».\n\n"
-        "<b>Что попадает в журнал:</b>\n"
-        "Обычные текстовые сообщения, фото, видео, голосовые и видеосообщения, "
-        "а также события редактирования и удаления.\n\n"
-        "<b>Как сохранить одноразовое (view-once):</b>\n"
-        "Когда приходит одноразовое фото/видео/голосовое/кружок, <b>не открывайте его</b> — "
-        "нажмите «Ответить» (reply) на него и отправьте любой текст (например «.»). "
-        "Бот пришлёт файл в этот чат. Функция доступна по подписке (💎 Подписка).\n\n"
-        "Поддержка: @flygods",
-        parse_mode="HTML",
-        reply_markup=help_inline()
+@dp.message(Command("help"))
+async def cmd_help(msg: Message, bot: Bot):
+    username = (await bot.me()).username
+    caption = (
+        USP
+        + f"\n\n1. Профиль → Изменить → Автоматизация чатов.\n2. Добавьте <code>@{username}</code> и выберите чаты.\n3. Проверьте подключение в /menu → Статус.\n\n💎 Ответьте на одноразовое медиа до открытия. Сохранение зависит от доступа Telegram к файлу. Защищённые вложения пропускаются."
     )
+    await send_card(bot, msg.chat.id, username, caption, help_inline())
+
+
+@dp.callback_query(F.data == "full_help")
+async def cb_full_help(cb: CallbackQuery, bot: Bot):
     await cb.answer()
+    await cmd_help(cb.message, bot)
+
+
+@dp.message(Command("paysupport"))
+async def payment_help(msg: Message):
+    await msg.answer(
+        "По вопросам оплаты напишите в поддержку. Укажите дату, сумму и номер операции из квитанции Stars.",
+        reply_markup=help_inline(),
+    )
 
 
 @dp.callback_query(F.data == "skip_msg")
@@ -788,8 +992,11 @@ async def cb_skip_msg(cb: CallbackQuery):
 async def cmd_menu(msg: Message):
     if msg.chat.type != "private":
         return
-    await msg.answer("<b>Главное меню</b>", parse_mode="HTML",
-                     reply_markup=menu_inline(msg.from_user.id))
+    await msg.answer(
+        USP + "\n\n📊 Журнал и настройки",
+        parse_mode="HTML",
+        reply_markup=menu_inline(msg.from_user.id),
+    )
 
 
 @dp.callback_query(F.data == "menu_status")
@@ -797,13 +1004,15 @@ async def cb_status(cb: CallbackQuery):
     uid = cb.from_user.id
     total, deleted = stats_for_owner(uid)
     conns = db.execute(
-        "SELECT conn_id, enabled, log_own FROM connections WHERE owner_id=?",
-        (uid,)
+        "SELECT conn_id, enabled, log_own FROM connections WHERE owner_id=?", (uid,)
     ).fetchall()
-    conn_lines = "\n".join(
-        f"• <code>{c['conn_id']}</code> — {'вкл' if c['enabled'] else 'выкл'}"
-        for c in conns
-    ) or "(нет подключений)"
+    conn_lines = (
+        "\n".join(
+            f"• <code>{c['conn_id']}</code> — {'вкл' if c['enabled'] else 'выкл'}"
+            for c in conns
+        )
+        or "(нет подключений)"
+    )
     if ADMIN_ID and uid == ADMIN_ID:
         sub = "админ-доступ (бесплатно)"
     else:
@@ -827,7 +1036,7 @@ async def cb_last(cb: CallbackQuery):
     rows = db.execute(
         "SELECT chat_id, message_id, username, text, media_type, deleted "
         "FROM messages WHERE owner_id=? ORDER BY rowid DESC LIMIT 10",
-        (uid,)
+        (uid,),
     ).fetchall()
     if not rows:
         out = "Пока пусто."
@@ -835,7 +1044,9 @@ async def cb_last(cb: CallbackQuery):
         lines = []
         for r in rows:
             flag = "🗑" if r["deleted"] else ("🖼" if r["media_type"] else "💬")
-            preview = (r["text"] or f"[{r['media_type'] or 'текст'}]")[:40].replace("\n", " ")
+            preview = (r["text"] or f"[{r['media_type'] or 'текст'}]")[:40].replace(
+                "\n", " "
+            )
             lines.append(
                 f"{flag} {esc(r['username'] or str(r['chat_id']))} "
                 f"#{r['message_id']}: {esc(preview)}"
@@ -848,89 +1059,99 @@ async def cb_last(cb: CallbackQuery):
 @dp.callback_query(F.data == "toggle_log_own")
 async def cb_toggle_log_own(cb: CallbackQuery):
     uid = cb.from_user.id
+    if not get_user_chat(uid):
+        return await cb.answer("Сначала подключите бота", show_alert=True)
     new_val = not get_log_own(uid)
     set_log_own(uid, new_val)
     try:
         await cb.message.edit_reply_markup(reply_markup=menu_inline(uid))
     except Exception:
         pass
-    await cb.answer(f"Логирование моих действий: {'ВКЛ' if new_val else 'ВЫКЛ'}",
-                    show_alert=False)
+    await cb.answer(
+        f"Логирование моих действий: {'ВКЛ' if new_val else 'ВЫКЛ'}", show_alert=False
+    )
 
 
 @dp.callback_query(F.data == "menu_clear")
+async def ask_clear(cb: CallbackQuery):
+    await cb.answer()
+    await cb.message.answer(
+        "Удалить весь журнал и сохранённые файлы? Подписка останется.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="Удалить журнал", callback_data="confirm_clear"
+                    ),
+                    InlineKeyboardButton(text="Отмена", callback_data="skip_msg"),
+                ]
+            ]
+        ),
+    )
+
+
+@dp.callback_query(F.data == "confirm_clear")
 async def cb_clear(cb: CallbackQuery):
     uid = cb.from_user.id
     rows = db.execute(
         "SELECT file_path FROM messages WHERE owner_id=? AND file_path IS NOT NULL",
-        (uid,)
+        (uid,),
     ).fetchall()
     for row in rows:
         path = row["file_path"]
-        if path and path != PROTECTED_SENTINEL and os.path.isfile(path):
+        if (
+            path
+            and path != PROTECTED_SENTINEL
+            and Path(path).resolve().parent == Path(MEDIA_DIR).resolve()
+            and os.path.isfile(path)
+        ):
             try:
                 os.remove(path)
             except OSError as exc:
                 print("media cleanup error:", exc)
     db.execute("DELETE FROM messages WHERE owner_id=?", (uid,))
     db.commit()
-    await cb.message.answer("🧹 База и сохранённые медиафайлы очищены.")
+    await cb.message.edit_text("🧹 Журнал очищен.")
     await cb.answer()
 
 
 # ---------- подписка: меню и оплата ----------
 
+
 async def show_sub_menu(bot: Bot, chat_id: int, uid: int):
-    if ADMIN_ID and uid == ADMIN_ID:
-        await bot.send_message(
-            chat_id,
-            "💎 <b>Подписка</b>\n\n"
-            "У вас <b>админ-доступ</b> — все функции бесплатны без ограничений "
-            "и без покупки подписки.",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[support_button()]])
-        )
-        return
-
-    active = has_active_sub(uid)
-    row = get_sub(uid)
-    exp = row["expires_at"] if row and row["expires_at"] else "—"
-    trial_avail = is_trial_available(uid)
-
-    lines = [
-        "<b>💎 Подписка</b>",
-        f"Статус: <b>{'активна' if active else 'нет'}</b>",
-    ]
-    if active:
-        lines.append(f"Действует до: <code>{exp}</code>")
-    lines.append("")
-    lines.append("Сохранение одноразовых (view-once) фото / видео / голосовых / кружков "
-                 "доступно только с подпиской.")
-    lines.append("")
-    if trial_avail:
-        lines.append(f"Пробный: {PRICE_TRIAL_STARS} ⭐ / {TRIAL_DAYS} дн. (один раз)")
-    lines.append(f"Месяц: {PRICE_MONTH_STARS} ⭐ / {MONTH_DAYS} дн.")
-    lines.append(f"Полгода: {PRICE_HALF_STARS} ⭐ / {HALF_DAYS} дн.")
-    lines.append(f"Год: {PRICE_YEAR_STARS} ⭐ / {YEAR_DAYS} дн.")
-
+    lines = [USP, ""]
     kb = []
-    if trial_avail:
-        kb.append([InlineKeyboardButton(
-            text=f"Пробный — {PRICE_TRIAL_STARS}⭐ / {TRIAL_DAYS} дн.",
-            callback_data="buy_trial")])
-    kb.append([InlineKeyboardButton(
-        text=f"Месяц — {PRICE_MONTH_STARS}⭐ / {MONTH_DAYS} дн.",
-        callback_data="buy_month")])
-    kb.append([InlineKeyboardButton(
-        text=f"Полгода — {PRICE_HALF_STARS}⭐ / {HALF_DAYS} дн.",
-        callback_data="buy_half")])
-    kb.append([InlineKeyboardButton(
-        text=f"Год — {PRICE_YEAR_STARS}⭐ / {YEAR_DAYS} дн.",
-        callback_data="buy_year")])
+    if uid == ADMIN_ID:
+        lines.append("💎 <b>Админ-доступ</b> · бесплатно, без срока")
+    else:
+        active = has_active_sub(uid)
+        lines.append(
+            "💎 Подписка до " + get_sub(uid)["expires_at"].replace("T", " ")
+            if active
+            else "💎 Подписка не активна"
+        )
+        lines.append(
+            "Одноразовые медиа · разовая оплата без автопродления. Срок добавляется к остатку."
+        )
+        for plan, (label, days, price) in PLANS.items():
+            if plan == "trial" and not is_trial_available(uid):
+                continue
+            kb.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"{label} · {days} дн. · {price} ⭐",
+                        callback_data=f"buy_{plan}",
+                    )
+                ]
+            )
+    kb.extend(app_rows())
     kb.append([support_button()])
-
-    await bot.send_message(chat_id, "\n".join(lines), parse_mode="HTML",
-                           reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+    await bot.send_message(
+        chat_id,
+        "\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb),
+    )
 
 
 @dp.message(Command("subscribe"))
@@ -946,35 +1167,31 @@ async def cb_sub_menu(cb: CallbackQuery, bot: Bot):
     await cb.answer()
 
 
-async def send_invoice_for(bot: Bot, chat_id: int, owner_id: int, plan: str):
-    if plan == "trial":
-        amount = PRICE_TRIAL_STARS
-        title = f"Пробный тариф {TRIAL_DAYS} дней"
-        payload = f"trial:{owner_id}"
-    elif plan == "month":
-        amount = PRICE_MONTH_STARS
-        title = f"Подписка на {MONTH_DAYS} дней"
-        payload = f"month:{owner_id}"
-    elif plan == "half":
-        amount = PRICE_HALF_STARS
-        title = f"Подписка на {HALF_DAYS} дней (полгода)"
-        payload = f"half:{owner_id}"
-    elif plan == "year":
-        amount = PRICE_YEAR_STARS
-        title = f"Подписка на {YEAR_DAYS} дней (год)"
-        payload = f"year:{owner_id}"
-    else:
-        return
-
-    await bot.send_invoice(
-        chat_id=chat_id,
-        title=title,
-        description="Сохранение одноразовых (view-once) медиа и голосовых",
-        payload=payload,
-        provider_token="",
-        currency="XTR",
-        prices=[LabeledPrice(label=title, amount=amount)],
+def can_buy(uid, plan):
+    return (
+        uid != ADMIN_ID
+        and isinstance(plan, str)
+        and plan in PLANS
+        and (plan != "trial" or is_trial_available(uid))
     )
+
+
+def invoice_args(owner_id, plan):
+    label, days, price = PLANS[plan]
+    return dict(
+        title=f"Ultra Modex · {label}",
+        description=f"Одноразовые медиа · {days} дн. Без автопродления.",
+        payload=f"{plan}:{owner_id}",
+        currency="XTR",
+        provider_token="",
+        prices=[LabeledPrice(label=label, amount=price)],
+    )
+
+
+async def send_invoice_for(bot: Bot, chat_id: int, owner_id: int, plan: str):
+    if not can_buy(owner_id, plan):
+        return await show_sub_menu(bot, chat_id, owner_id)
+    await bot.send_invoice(chat_id=chat_id, **invoice_args(owner_id, plan))
 
 
 @dp.callback_query(F.data == "buy_trial")
@@ -1005,65 +1222,98 @@ async def cb_buy_year(cb: CallbackQuery, bot: Bot):
     await cb.answer()
 
 
+def payment_plan(payment, uid):
+    plan = payment.invoice_payload.partition(":")[0]
+    if (
+        plan in PLANS
+        and payment.invoice_payload == f"{plan}:{uid}"
+        and payment.currency == "XTR"
+        and payment.total_amount == PLANS[plan][2]
+    ):
+        return plan
+    return None
+
+
 @dp.pre_checkout_query()
 async def pre_checkout(q: PreCheckoutQuery, bot: Bot):
-    try:
-        payload = q.invoice_payload or ""
-        allowed = ("trial:", "month:", "half:", "year:")
-        if not payload.startswith(allowed):
-            await bot.answer_pre_checkout_query(q.id, ok=False,
-                                                error_message="Неверный заказ")
-            return
-        owner_id = int(payload.split(":", 1)[1])
-        if owner_id != q.from_user.id:
-            await bot.answer_pre_checkout_query(q.id, ok=False,
-                                                error_message="Оплата не для вас")
-            return
-    except Exception as e:
-        print("pre_checkout error:", e)
-        await bot.answer_pre_checkout_query(q.id, ok=False, error_message="Ошибка")
-        return
-    await bot.answer_pre_checkout_query(q.id, ok=True)
+    uid = q.from_user.id
+    plan = payment_plan(q, uid)
+    ok = can_buy(uid, plan)
+    if ok and plan == "trial":
+        now = int(time.time())
+        with db:
+            ok = (
+                db.execute(
+                    """INSERT INTO trial_reservations VALUES(?,?,?)
+                ON CONFLICT(owner_id) DO UPDATE SET query_id=excluded.query_id,until_ts=excluded.until_ts
+                WHERE until_ts<=? OR query_id=excluded.query_id""",
+                    (uid, q.id, now + 300, now),
+                ).rowcount
+                == 1
+            )
+    await bot.answer_pre_checkout_query(
+        q.id,
+        ok=ok,
+        error_message=None
+        if ok
+        else "Счёт недоступен. Проверьте /subscribe. После отмены пробного подождите 5 минут.",
+    )
 
 
 @dp.message(F.successful_payment)
 async def on_payment(msg: Message, bot: Bot):
     sp: SuccessfulPayment = msg.successful_payment
-    payload = sp.invoice_payload or ""
-    try:
-        if payload.startswith("trial:"):
-            owner_id = int(payload.split(":", 1)[1])
-            exp = activate_sub(owner_id, "trial", TRIAL_DAYS, is_trial=True)
-            text = (f"✅ Пробный тариф активирован.\n"
-                    f"Действует до: <code>{exp.isoformat(timespec='seconds')}</code>")
-        elif payload.startswith("month:"):
-            owner_id = int(payload.split(":", 1)[1])
-            exp = activate_sub(owner_id, "month", MONTH_DAYS, is_trial=False)
-            text = (f"✅ Подписка на месяц активирована.\n"
-                    f"Действует до: <code>{exp.isoformat(timespec='seconds')}</code>")
-        elif payload.startswith("half:"):
-            owner_id = int(payload.split(":", 1)[1])
-            exp = activate_sub(owner_id, "half", HALF_DAYS, is_trial=False)
-            text = (f"✅ Подписка на полгода активирована.\n"
-                    f"Действует до: <code>{exp.isoformat(timespec='seconds')}</code>")
-        elif payload.startswith("year:"):
-            owner_id = int(payload.split(":", 1)[1])
-            exp = activate_sub(owner_id, "year", YEAR_DAYS, is_trial=False)
-            text = (f"✅ Подписка на год активирована.\n"
-                    f"Действует до: <code>{exp.isoformat(timespec='seconds')}</code>")
+    uid = msg.from_user.id
+    plan = payment_plan(sp, uid)
+    if not plan:
+        return await msg.answer(
+            "Не удалось сверить платёж. Сохраните квитанцию и обратитесь в /paysupport."
+        )
+    with db:
+        inserted = db.execute(
+            "INSERT INTO charges VALUES(?,?,?,?,?) ON CONFLICT(charge_id) DO NOTHING",
+            (
+                sp.telegram_payment_charge_id,
+                uid,
+                plan,
+                sp.total_amount,
+                int(time.time()),
+            ),
+        ).rowcount
+        if not inserted:
+            return
+        duplicate_trial = plan == "trial" and bool(
+            get_sub(uid) and get_sub(uid)["trial_used"]
+        )
+        if duplicate_trial:
+            db.execute(
+                "DELETE FROM charges WHERE charge_id=?",
+                (sp.telegram_payment_charge_id,),
+            )
         else:
-            text = "⚠️ Неизвестный платёж"
-    except Exception as e:
-        print("on_payment error:", e)
-        text = "⚠️ Ошибка активации подписки"
-    await msg.answer(text, parse_mode="HTML")
+            exp = activate_sub(uid, plan, PLANS[plan][1], plan == "trial", commit=False)
+            db.execute("DELETE FROM trial_reservations WHERE owner_id=?", (uid,))
+    if duplicate_trial:
+        try:
+            await bot.refund_star_payment(
+                user_id=uid, telegram_payment_charge_id=sp.telegram_payment_charge_id
+            )
+        except TelegramAPIError:
+            return await msg.answer(
+                "Повторная оплата пробного тарифа. Для возврата свяжитесь с /paysupport."
+            )
+        return await msg.answer(
+            "Пробный тариф уже использован. Повторный платёж возвращён."
+        )
+    await msg.answer(f"✅ {PLANS[plan][0]} · подписка до {exp:%d.%m.%Y %H:%M}.")
 
 
 # ---------- админ: статистика и ручное управление ----------
 
+
 @dp.message(Command("stats"))
 async def cmd_stats(msg: Message):
-    if msg.from_user.id != ADMIN_ID:
+    if not ADMIN_ID or msg.from_user.id != ADMIN_ID:
         return
     conns = db.execute(
         "SELECT conn_id, owner_id, user_chat_id, enabled, log_own, created_at "
@@ -1074,12 +1324,11 @@ async def cmd_stats(msg: Message):
         "<b>📈 Статистика бота</b>",
         f"Всего подключений: <b>{len(conns)}</b>",
         f"Активных: <b>{active}</b>",
-        ""
+        "",
     ]
     for c in conns:
         cnt = db.execute(
-            "SELECT COUNT(*) AS c FROM messages WHERE owner_id=?",
-            (c["owner_id"],)
+            "SELECT COUNT(*) AS c FROM messages WHERE owner_id=?", (c["owner_id"],)
         ).fetchone()["c"]
         status = "вкл" if c["enabled"] else "выкл"
         if ADMIN_ID and c["owner_id"] == ADMIN_ID:
@@ -1090,12 +1339,13 @@ async def cmd_stats(msg: Message):
             f"• owner <code>{c['owner_id']}</code> — {status}, "
             f"сообщений: {cnt}, подписка: {sub}, с {c['created_at']}"
         )
-    await msg.answer("\n".join(lines), parse_mode="HTML")
+    for start in range(0, len(lines), 20):
+        await msg.answer("\n".join(lines[start : start + 20]), parse_mode="HTML")
 
 
 @dp.message(Command("users"))
 async def cmd_users(msg: Message):
-    if msg.from_user.id != ADMIN_ID:
+    if not ADMIN_ID or msg.from_user.id != ADMIN_ID:
         return
     conns = db.execute(
         "SELECT owner_id, user_chat_id, enabled, created_at FROM connections ORDER BY created_at"
@@ -1116,12 +1366,13 @@ async def cmd_users(msg: Message):
             f"• <code>{c['owner_id']}</code> (chat {c['user_chat_id']}) — "
             f"{'вкл' if c['enabled'] else 'выкл'} с {c['created_at']}, подписка: {sub_info}"
         )
-    await msg.answer("\n".join(lines), parse_mode="HTML")
+    for start in range(0, len(lines), 20):
+        await msg.answer("\n".join(lines[start : start + 20]), parse_mode="HTML")
 
 
 @dp.message(Command("grant"))
 async def cmd_grant(msg: Message):
-    if msg.from_user.id != ADMIN_ID:
+    if not ADMIN_ID or msg.from_user.id != ADMIN_ID:
         return
     parts = (msg.text or "").split()
     if len(parts) < 3:
@@ -1133,14 +1384,18 @@ async def cmd_grant(msg: Message):
     except Exception:
         await msg.answer("Неверные аргументы")
         return
+    if not (0 < owner_id < 2**63 and 1 <= days <= 36500):
+        return await msg.answer("Проверьте ID и срок (1–36500 дней).")
     exp = activate_sub(owner_id, "manual", days, is_trial=False)
-    await msg.answer(f"✅ Выдана подписка {owner_id} на {days} дн. до "
-                     f"{exp.isoformat(timespec='seconds')}")
+    await msg.answer(
+        f"✅ Выдана подписка {owner_id} на {days} дн. до "
+        f"{exp.isoformat(timespec='seconds')}"
+    )
 
 
 @dp.message(Command("revoke"))
 async def cmd_revoke(msg: Message):
-    if msg.from_user.id != ADMIN_ID:
+    if not ADMIN_ID or msg.from_user.id != ADMIN_ID:
         return
     parts = (msg.text or "").split()
     if len(parts) < 2:
@@ -1151,8 +1406,10 @@ async def cmd_revoke(msg: Message):
     except Exception:
         await msg.answer("Неверный ID")
         return
-    db.execute("UPDATE subscriptions SET expires_at=? WHERE owner_id=?",
-               (datetime.now().isoformat(timespec="seconds"), owner_id))
+    db.execute(
+        "UPDATE subscriptions SET expires_at=? WHERE owner_id=?",
+        (datetime.now().isoformat(timespec="seconds"), owner_id),
+    )
     db.commit()
     await msg.answer(f"✅ Подписка {owner_id} отозвана.")
 
@@ -1162,20 +1419,18 @@ async def on_connection(conn: BusinessConnection, bot: Bot):
     owner_id = conn.user.id
     user_chat_id = getattr(conn, "user_chat_id", None) or owner_id
     upsert_conn(conn.id, owner_id, user_chat_id, conn.is_enabled)
-    print(f"NEW_CONNECTION: owner_id={owner_id}, conn_id={conn.id}, enabled={conn.is_enabled}")
+
     try:
         if conn.is_enabled:
             await bot.send_message(
                 user_chat_id,
                 "✅ <b>Подключение активно</b>",
                 parse_mode="HTML",
-                reply_markup=bottom_menu()
+                reply_markup=bottom_menu(),
             )
         else:
             await bot.send_message(
-                user_chat_id,
-                "⚠️ <b>Подключение отключено</b>",
-                parse_mode="HTML"
+                user_chat_id, "⚠️ <b>Подключение отключено</b>", parse_mode="HTML"
             )
     except Exception as e:
         print("conn notify error:", e)
@@ -1198,7 +1453,7 @@ async def on_business_message(msg: Message, bot: Bot):
         r = msg.reply_to_message
         mtype_r, file_id_r, ext_r = detect_media(r)
 
-        if mtype_r and file_id_r:
+        if mtype_r and file_id_r and not r.has_protected_content:
             r_uid, r_uname = who_label(r)
             rec = get_msg(owner_id, msg.chat.id, r.message_id)
 
@@ -1209,13 +1464,13 @@ async def on_business_message(msg: Message, bot: Bot):
                 is_recent = False
                 if r.date:
                     try:
-                        is_recent = (datetime.now() - r.date.replace(tzinfo=None)) < timedelta(hours=2)
+                        is_recent = 0 <= time.time() - r.date.timestamp() < 7200
                     except Exception:
                         is_recent = False
                 pending = is_recent
             else:
                 protected = str(rec["file_path"] or "") == PROTECTED_SENTINEL
-                pending = not protected and not had_file(rec)
+                pending = not protected and rec["file_path"] in (None, "")
 
             if pending:
                 if not has_active_sub(owner_id):
@@ -1225,7 +1480,7 @@ async def on_business_message(msg: Message, bot: Bot):
                         f"<b>{media_type_ru(mtype_r)}</b>.\n\n"
                         f"Просмотр и сохранение доступны только с подпиской.",
                         parse_mode="HTML",
-                        reply_markup=sub_lock_inline()
+                        reply_markup=sub_lock_inline(),
                     )
                 else:
                     key = (owner_id, msg.chat.id, r.message_id)
@@ -1234,38 +1489,55 @@ async def on_business_message(msg: Message, bot: Bot):
                         try:
                             filename = f"{owner_id}_{msg.chat.id}_{r.message_id}_{mtype_r}{ext_r}"
                             path = os.path.join(MEDIA_DIR, filename)
-                            fpath = None
-                            try:
-                                await bot.download(file_id_r, destination=path)
-                                if os.path.isfile(path) and os.path.getsize(path) > 0:
-                                    fpath = path
-                            except Exception as exc:
-                                print("reply download error:", exc)
-
+                            fpath = await download_atomic(bot, file_id_r, path)
                             r_text = r.text or r.caption or ""
 
                             if fpath:
-                                save_msg(owner_id, msg.chat.id, r.message_id, r_uid, r_uname,
-                                         r.date.isoformat() if r.date else "",
-                                         r_text, mtype_r, fpath)
-                                header = (f"👁 <i>одноразовое сообщение</i> · "
-                                          f"{user_link(r_uid, r_uname)}")
-                                body = f"<blockquote>{esc(r_text)}</blockquote>" if r_text else ""
-                                await send_log(bot, user_chat_id, header, body, fpath, mtype_r)
+                                save_msg(
+                                    owner_id,
+                                    msg.chat.id,
+                                    r.message_id,
+                                    r_uid,
+                                    r_uname,
+                                    r.date.isoformat() if r.date else "",
+                                    r_text,
+                                    mtype_r,
+                                    fpath,
+                                )
+                                header = (
+                                    f"👁 <i>одноразовое сообщение</i> · "
+                                    f"{user_link(r_uid, r_uname)}"
+                                )
+                                body = (
+                                    f"<blockquote>{esc(r_text)}</blockquote>"
+                                    if r_text
+                                    else ""
+                                )
+                                await send_log(
+                                    bot, user_chat_id, header, body, fpath, mtype_r
+                                )
                             else:
                                 await bot.send_message(
                                     user_chat_id,
                                     f"⚠️ Не удалось скачать {mtype_r} из reply #{r.message_id} "
                                     f"(возможно, уже открыто).",
-                                    parse_mode="HTML"
+                                    parse_mode="HTML",
                                 )
                         finally:
                             PROCESSING_VIEW.discard(key)
 
         rmtype, rfpath = await download_message_media(bot, msg, owner_id)
-        save_msg(owner_id, msg.chat.id, msg.message_id, uid, uname,
-                 msg.date.isoformat() if msg.date else "",
-                 text, rmtype, rfpath)
+        save_msg(
+            owner_id,
+            msg.chat.id,
+            msg.message_id,
+            uid,
+            uname,
+            msg.date.isoformat() if msg.date else "",
+            text,
+            rmtype,
+            rfpath,
+        )
         return
 
     # 2) Обычное новое сообщение
@@ -1277,17 +1549,22 @@ async def on_business_message(msg: Message, bot: Bot):
         save_fpath = PROTECTED_SENTINEL
 
     save_msg(
-        owner_id, msg.chat.id, msg.message_id, uid, uname,
+        owner_id,
+        msg.chat.id,
+        msg.message_id,
+        uid,
+        uname,
         msg.date.isoformat() if msg.date else "",
-        text, mtype, save_fpath
+        text,
+        mtype,
+        save_fpath,
     )
 
-    if mtype and not fpath:
+    if mtype and (not fpath or protected_flag):
         if protected_flag:
             await bot.send_message(
                 user_chat_id,
-                "ℹ️ Telegram пометил вложение как защищённое; оно не сохранено.\n"
-                "Можно попробовать reply — иногда это помогает."
+                "ℹ️ Telegram пометил вложение как защищённое; оно не сохранено.\n",
             )
         elif uid != owner_id or log_own:
             await bot.send_message(
@@ -1295,7 +1572,7 @@ async def on_business_message(msg: Message, bot: Bot):
                 f"👁 <i>вероятно одноразовое {mtype}</i> · {user_link(uid, uname)}\n\n"
                 f"⚠️ Не открывай его. Ответь на него reply в чате, чтобы сохранить "
                 f"(по подписке).",
-                parse_mode="HTML"
+                parse_mode="HTML",
             )
 
 
@@ -1323,9 +1600,15 @@ async def on_edit(msg: Message, bot: Bot):
 
     mtype, fpath = await download_message_media(bot, msg, owner_id)
     save_msg(
-        owner_id, msg.chat.id, msg.message_id, uid, uname,
+        owner_id,
+        msg.chat.id,
+        msg.message_id,
+        uid,
+        uname,
         msg.date.isoformat() if msg.date else "",
-        new_text, mtype, fpath
+        new_text,
+        mtype,
+        fpath,
     )
 
     if not log_own and uid == owner_id:
@@ -1343,23 +1626,11 @@ async def on_edit(msg: Message, bot: Bot):
 @dp.deleted_business_messages()
 async def on_deleted(event: BusinessMessagesDeleted, bot: Bot):
     conn = await ensure_conn(bot, event.business_connection_id)
-    if conn:
-        owner_id = conn["owner_id"]
-        user_chat_id = conn["user_chat_id"] or owner_id
-        log_own = bool(conn["log_own"])
-    else:
-        owner_id = None
-        user_chat_id = None
-        log_own = False
-        for mid in event.message_ids:
-            rec = get_msg_any(event.chat.id, mid)
-            if rec and rec["owner_id"]:
-                owner_id = rec["owner_id"]
-                user_chat_id = get_user_chat(owner_id) or owner_id
-                log_own = get_log_own(owner_id)
-                break
-        if not owner_id:
-            return
+    if not conn or not conn["enabled"]:
+        return
+    owner_id = conn["owner_id"]
+    user_chat_id = conn["user_chat_id"] or owner_id
+    log_own = bool(conn["log_own"])
 
     seen = set()
     for mid in event.message_ids:
@@ -1368,10 +1639,6 @@ async def on_deleted(event: BusinessMessagesDeleted, bot: Bot):
         seen.add(mid)
 
         rec = get_msg(owner_id, event.chat.id, mid)
-        if not rec:
-            rec = get_msg_any(event.chat.id, mid)
-            if rec and rec["owner_id"] != owner_id:
-                rec = None
         if not rec:
             continue
 
@@ -1387,19 +1654,19 @@ async def on_deleted(event: BusinessMessagesDeleted, bot: Bot):
         fpath = rec["file_path"]
 
         if fpath and fpath != PROTECTED_SENTINEL and os.path.exists(fpath):
-            await send_log(bot, user_chat_id, header, body,
-                           fpath, rec["media_type"])
+            await send_log(bot, user_chat_id, header, body, fpath, rec["media_type"])
         else:
-            await bot.send_message(user_chat_id,
-                                   f"{header}\n\n{body}".strip(),
-                                   parse_mode="HTML")
+            await send_long(bot, user_chat_id, f"{header}\n\n{body}".strip())
         mark_deleted(owner_id, event.chat.id, mid)
 
 
 async def set_commands(bot: Bot):
-    from aiogram.types import (BotCommand, BotCommandScopeChat,
-                               BotCommandScopeDefault,
-                               BotCommandScopeAllPrivateChats)
+    from aiogram.types import (
+        BotCommand,
+        BotCommandScopeAllPrivateChats,
+        BotCommandScopeChat,
+        BotCommandScopeDefault,
+    )
 
     public_cmds = [
         BotCommand(command="start", description="Запуск и инструкция"),
@@ -1421,30 +1688,32 @@ async def set_commands(bot: Bot):
             BotCommand(command="revoke", description="Отозвать подписку (админ)"),
         ]
         try:
-            await bot.set_my_commands(admin_cmds,
-                                      scope=BotCommandScopeChat(chat_id=ADMIN_ID))
+            await bot.set_my_commands(
+                admin_cmds, scope=BotCommandScopeChat(chat_id=ADMIN_ID)
+            )
         except Exception as e:
             print("set admin commands error:", e)
 
 
 async def main():
     if not BOT_TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN. Установите переменную окружения BOT_TOKEN.")
+        raise RuntimeError(
+            "Не задан BOT_TOKEN. Установите переменную окружения BOT_TOKEN."
+        )
     bot = Bot(BOT_TOKEN)
-    await set_commands(bot)
-    print("business logger bot started")
-    await dp.start_polling(
-        bot,
-        allowed_updates=[
-            "message",
-            "callback_query",
-            "pre_checkout_query",
-            "business_connection",
-            "business_message",
-            "edited_business_message",
-            "deleted_business_messages",
-        ],
-    )
+    async with bot:
+        runner = await start_server(bot, sys.modules[__name__], PORT)
+        try:
+            await set_commands(bot)
+            await dp.start_polling(
+                bot,
+                allowed_updates=dp.resolve_used_update_types(),
+                close_bot_session=False,
+                handle_as_tasks=True,
+            )
+        finally:
+            await runner.cleanup()
+            db.close()
 
 
 if __name__ == "__main__":

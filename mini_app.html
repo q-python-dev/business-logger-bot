@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="color-scheme" content="dark" />
+    <title>Ultra Modex</title>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      :root {
+        --accent: #92caff;
+        --muted: #a9adc5;
+        --border: #ffffff16;
+      }
+      body {
+        margin: 0;
+        background:
+          radial-gradient(ellipse at 60% 0, #272249, transparent 55%), #0c0e18;
+        color: #fafaff;
+        font:
+          15px/1.45 system-ui,
+          sans-serif;
+        min-height: 100vh;
+      }
+      main {
+        max-width: 530px;
+        margin: auto;
+        padding: calc(16px + env(safe-area-inset-top)) 16px
+          calc(24px + env(safe-area-inset-bottom));
+      }
+      header,
+      .row,
+      button,
+      .brand {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .brand {
+        font-size: 20px;
+        letter-spacing: -0.7px;
+        font-weight: 750;
+      }
+      button {
+        color: inherit;
+        background: #ffffff09;
+        border: 1px solid var(--border);
+        border-radius: 15px;
+        font: inherit;
+        font-weight: 600;
+        cursor: pointer;
+        padding: 12px 14px;
+        min-height: 44px;
+        transition:
+          background 0.2s,
+          transform 0.15s;
+      }
+      button:active {
+        transform: scale(0.97);
+      }
+      button:hover {
+        background: #ffffff14;
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+      header button {
+        color: var(--accent);
+        font-size: 14px;
+      }
+      section {
+        margin-top: 16px;
+        border-radius: 22px;
+        border: 1px solid var(--border);
+        background: #191b2b;
+        padding: 18px;
+        animation: enter 0.35s ease;
+      }
+      @keyframes enter {
+        from {
+          transform: translateY(6px);
+          opacity: 0;
+        }
+      }
+      #hero {
+        isolation: isolate;
+        position: relative;
+        overflow: hidden;
+        background: linear-gradient(115deg, #353572, #5535ae 75%, #784bfd);
+        box-shadow: 0 12px 32px #0002;
+      }
+      #hero:before {
+        content: "";
+        position: absolute;
+        inset: auto -44px -95px auto;
+        width: 222px;
+        height: 222px;
+        border: 1px solid #ffffff24;
+        border-radius: 50%;
+        box-shadow:
+          0 0 0 20px #ffffff08,
+          0 0 0 40px #ffffff08,
+          0 0 0 60px #ffffff08;
+        z-index: -1;
+      }
+      #badge {
+        font-size: 12px;
+        background: #28205499;
+        border-radius: 16px;
+        padding: 5px 10px;
+      }
+      #badge.active {
+        background: #183c46;
+        color: #82ffcf;
+      }
+      #hero small {
+        color: #e4ddff;
+      }
+      h1 {
+        font-size: 32px;
+        letter-spacing: -1px;
+        margin: 12px 0 0;
+      }
+      h2 {
+        font-size: 17px;
+        margin: 0 0 13px;
+      }
+      small {
+        display: block;
+        color: var(--muted);
+        font-size: 13px;
+        font-weight: 400;
+      }
+      .track {
+        height: 6px;
+        border-radius: 8px;
+        background: #120d433d;
+        margin: 15px 0 7px;
+        overflow: hidden;
+      }
+      #bar {
+        height: 100%;
+        width: 0;
+        background: linear-gradient(90deg, #91f0fd, #fff);
+        transition: width 0.5s ease;
+      }
+      #choices {
+        display: grid;
+        gap: 8px;
+      }
+      #choices button {
+        text-align: left;
+      }
+      #choices button:last-child {
+        border-color: #a88bff8c;
+        background: #865cff19;
+      }
+      .price {
+        color: #ffe09a;
+        white-space: nowrap;
+      }
+      .note {
+        margin-top: 12px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 15px;
+      }
+      .grid b {
+        font-size: 23px;
+        overflow-wrap: anywhere;
+        font-variant-numeric: tabular-nums;
+      }
+      #toggle {
+        width: 100%;
+        border: 0;
+        border-top: 1px solid var(--border);
+        padding: 16px 0 0;
+        margin-top: 16px;
+        border-radius: 0;
+        background: none;
+        text-align: left;
+        font-size: 14px;
+      }
+      #toggle i {
+        display: block;
+        min-width: 44px;
+        border-radius: 14px;
+        background: #444961;
+        padding: 3px;
+      }
+      #toggle i:after {
+        content: "";
+        display: block;
+        width: 20px;
+        height: 20px;
+        background: white;
+        border-radius: 50%;
+        transition: transform 0.2s;
+      }
+      #toggle[aria-checked="true"] i {
+        background: #7357ef;
+      }
+      #toggle[aria-checked="true"] i:after {
+        transform: translateX(18px);
+      }
+      #notice:not(:empty) {
+        position: sticky;
+        top: 6px;
+        z-index: 2;
+        padding: 14px 16px;
+        margin-top: 12px;
+        background: #303451;
+        border: 1px solid #7576aa;
+        border-radius: 14px;
+      }
+      #reload {
+        justify-content: center;
+        width: 100%;
+        margin-top: 16px;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        * {
+          transition: none !important;
+          animation: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="brand">
+          <svg width="35" height="35" viewBox="0 0 40 40" aria-hidden="true">
+            <rect width="40" height="40" rx="13" fill="#7955f5" />
+            <path
+              d="M5 20Q20 1 35 20Q20 39 5 20Z"
+              fill="none"
+              stroke="white"
+              stroke-width="2.6"
+            />
+            <circle cx="20" cy="20" r="5" fill="#9cf6ff" /></svg
+          >Ultra Modex
+        </div>
+        <button id="close">Закрыть</button>
+      </header>
+      <div id="notice" role="status">Загружаем данные…</div>
+      <div id="content" hidden>
+        <section id="hero">
+          <div class="row"><small>Моя подписка</small><b id="badge"></b></div>
+          <h1 id="plan"></h1>
+          <small id="expiry"></small>
+          <div class="track"><div id="bar"></div></div>
+          <small id="days"></small>
+        </section>
+        <section id="offers">
+          <h2 id="action"></h2>
+          <div id="choices"></div>
+          <small class="note"
+            >Разовая оплата в Telegram Stars. При продлении дни прибавятся к
+            остатку.</small
+          >
+        </section>
+        <section>
+          <h2>Журнал</h2>
+          <div class="grid">
+            <div><small>Сообщения</small><b id="total"></b></div>
+            <div><small>Удалённые</small><b id="deleted"></b></div>
+            <div><small>Одноразовые*</small><b id="view_once"></b></div>
+            <div>
+              <small>Активные подключения</small><b id="connections"></b>
+            </div>
+          </div>
+          <small class="note"
+            >* Оценка по медиа без файла. Сюда попадают и ошибки
+            загрузки.</small
+          >
+          <button id="toggle" role="switch" aria-checked="false">
+            Логировать мои действия<i></i>
+          </button>
+          <small id="hint"></small>
+        </section>
+      </div>
+      <button id="reload">↻ Обновить статус</button>
+    </main>
+    <script>
+      "use strict";
+      const tg = window.Telegram?.WebApp;
+      const el = (id) => document.getElementById(id);
+      const notice = (text) => (el("notice").textContent = text);
+      const labels = { trial: "✨", month: "🌙", half: "💎", year: "🚀" };
+      let state,
+        busy = false;
+      function theme() {
+        const color = tg.themeParams?.button_color;
+        if (color)
+          document.documentElement.style.setProperty(
+            "--accent",
+            "color-mix(in srgb, " + color + " 45%, white)",
+          );
+      }
+      async function api(path, body) {
+        if (!tg?.initData)
+          throw Error(
+            "Откройте приложение из личного чата с @Ultra_Modex_bot.",
+          );
+        const response = await fetch("/api/" + path, {
+          method: body ? "POST" : "GET",
+          cache: "no-store",
+          headers: {
+            "X-Telegram-Init-Data": tg.initData,
+            "Content-Type": "application/json",
+          },
+          body: body ? JSON.stringify(body) : undefined,
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!response.ok) {
+          if ([401, 403].includes(response.status)) el("content").hidden = true;
+          if ([401, 403, 409].includes(response.status))
+            throw Error(await response.text());
+          throw Error("Не удалось выполнить запрос. Попробуйте ещё раз.");
+        }
+        return response.json();
+      }
+      function disable(value) {
+        busy = value;
+        for (const node of document.querySelectorAll("button:not(#close)"))
+          node.disabled = value;
+        el("toggle").disabled = value || !state?.can_toggle;
+      }
+      async function run(fn) {
+        if (busy) return;
+        disable(true);
+        notice("");
+        try {
+          await fn();
+        } catch (err) {
+          notice(
+            err instanceof TypeError || err.name === "TimeoutError"
+              ? "Нет ответа от сервера. Обновите статус."
+              : err.message,
+          );
+        } finally {
+          disable(false);
+        }
+      }
+      async function refresh() {
+        const s = (state = await api("me"));
+        const admin = s.plan === "admin";
+        el("content").hidden = false;
+        el("badge").textContent = s.active ? "● Активна" : "Не активна";
+        el("badge").classList.toggle("active", s.active);
+        el("plan").textContent = s.label;
+        el("expiry").textContent = admin
+          ? "Все функции бесплатно"
+          : s.expires_at
+            ? (s.active ? "До " : "Истекла ") +
+              new Date(s.expires_at).toLocaleString("ru-RU", {
+                dateStyle: "medium",
+                timeStyle: "short",
+              })
+            : "Для одноразовых медиа выберите тариф";
+        el("days").textContent = admin
+          ? "Без ограничения срока"
+          : "Осталось дней · " + s.days_left;
+        el("bar").style.width =
+          (admin
+            ? 100
+            : Math.min(
+                100,
+                (100 * s.days_left) / (s.period || s.days_left || 1),
+              )) + "%";
+        el("offers").hidden = admin;
+        el("action").textContent = s.active
+          ? "Продлить подписку"
+          : "Выбрать тариф";
+        el("choices").replaceChildren();
+        for (const p of s.plans) {
+          const b = document.createElement("button"),
+            title = document.createElement("span"),
+            price = document.createElement("span"),
+            days = document.createElement("small");
+          title.textContent = labels[p.id] + " " + p.label;
+          days.textContent =
+            p.days + " дн." + (p.id === "trial" ? " · один раз" : "");
+          title.append(days);
+          price.className = "price";
+          price.textContent = p.price + " ⭐";
+          b.append(title, price);
+          b.disabled = busy;
+          b.onclick = () => run(() => buy(p.id));
+          el("choices").append(b);
+        }
+        for (const id of ["total", "deleted", "view_once"])
+          el(id).textContent = s.stats[id].toLocaleString("ru-RU");
+        el("connections").textContent = s.active_connections;
+        el("toggle").setAttribute("aria-checked", s.log_own);
+        el("hint").textContent = s.can_toggle
+          ? "Уведомления о ваших правках и удалениях."
+          : "Сначала подключите бота к чатам.";
+      }
+      async function buy(plan) {
+        if (!tg.isVersionAtLeast("6.1"))
+          throw Error("Обновите Telegram для оплаты.");
+        const old = state.expires_at;
+        const { invoice_link } = await api("invoice", { plan });
+        const status = await new Promise((resolve) =>
+          tg.openInvoice(invoice_link, resolve),
+        );
+        if (status === "cancelled") return notice("Оплата отменена.");
+        if (status === "failed") return notice("Оплата не прошла.");
+        notice("Проверяем оплату…");
+        for (const delay of [0, 800, 1500, 3000, 5000]) {
+          await new Promise((resolve) => setTimeout(resolve, delay));
+          await refresh();
+          if (state.active && state.expires_at !== old)
+            return notice("Готово! Подписка обновлена.");
+        }
+        notice(
+          "Ждём подтверждения. Не оплачивайте повторно. Обновите статус позже или напишите /paysupport.",
+        );
+      }
+      el("toggle").onclick = () =>
+        run(async () => {
+          const result = await api("toggle_log_own", { value: !state.log_own });
+          state.log_own = result.log_own;
+          el("toggle").setAttribute("aria-checked", state.log_own);
+        });
+      el("reload").onclick = () => run(refresh);
+      el("close").onclick = () => (tg ? tg.close() : window.close());
+      if (tg) {
+        tg.ready();
+        tg.expand();
+        theme();
+        tg.onEvent("themeChanged", theme);
+      }
+      run(refresh);
+    </script>
+  </body>
+</html>

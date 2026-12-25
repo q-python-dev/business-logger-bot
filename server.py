@@ -1,0 +1,197 @@
+"""HTTP routes share the bot's event loop. Never expose the data directory."""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import math
+import sqlite3
+import time
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import parse_qsl
+
+from aiogram.exceptions import TelegramAPIError
+from aiohttp import web
+
+
+def verify(raw: str, token: str) -> int:
+    try:
+        pairs = parse_qsl(
+            raw,
+            strict_parsing=True,
+            keep_blank_values=True,
+            max_num_fields=40,
+            errors="strict",
+        )
+        data = dict(pairs)
+        if not token or len(data) != len(pairs):
+            raise ValueError
+        signature = data.pop("hash")
+        check = "\n".join(f"{key}={data[key]}" for key in sorted(data))
+        secret = hmac.digest(b"WebAppData", token.encode(), hashlib.sha256)
+        expected = hmac.digest(secret, check.encode(), hashlib.sha256).hex()
+        if not hmac.compare_digest(expected, signature):
+            raise ValueError
+        if not -30 <= time.time() - int(data["auth_date"]) <= 3600:
+            raise ValueError
+        uid = json.loads(data["user"])["id"]
+        if type(uid) is not int or not 0 < uid < 2**63:
+            raise ValueError
+        return uid
+    except (KeyError, ValueError, TypeError, RecursionError):
+        raise web.HTTPUnauthorized(
+            text="Откройте приложение заново в Telegram."
+        ) from None
+
+
+def counts(path, uid):
+    con = sqlite3.connect(path, timeout=3)
+    try:
+        con.execute("PRAGMA query_only=ON")
+        row = con.execute(
+            """SELECT count(*),count(*) FILTER(WHERE deleted=1),
+            count(*) FILTER(WHERE media_type IS NOT NULL AND (file_path IS NULL OR file_path=''))
+            FROM messages WHERE owner_id=?""",
+            (uid,),
+        ).fetchone()
+        return dict(zip(("total", "deleted", "view_once"), row))
+    finally:
+        con.close()
+
+
+def create_app(bot, core):
+    html = Path(__file__).with_name("mini_app.html").read_text(encoding="utf-8")
+    secret = core.BOT_TOKEN
+    limit = asyncio.Semaphore(4)
+    key_type = getattr(web, "RequestKey", str)
+    uid_key = key_type("uid")
+    conn_key = key_type("connections")
+
+    @web.middleware
+    async def guard(request, handler):
+        if request.path.startswith("/api/"):
+            uid = verify(request.headers.get("X-Telegram-Init-Data", ""), secret)
+            conn = core.db.execute(
+                "SELECT count(*),count(*) FILTER(WHERE enabled=1) FROM connections WHERE owner_id=?",
+                (uid,),
+            ).fetchone()
+            if uid != core.ADMIN_ID and not conn[0] and not core.get_sub(uid):
+                raise web.HTTPForbidden(
+                    text="Подключите бота через «Автоматизацию чатов» или оформите подписку в /subscribe."
+                )
+            request[uid_key] = uid
+            request[conn_key] = conn
+        return await handler(request)
+
+    async def headers(request, response):
+        response.headers.update(
+            {
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline' https://telegram.org; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'",
+            }
+        )
+
+    async def page(request):
+        return web.Response(text=html, content_type="text/html")
+
+    async def me(request):
+        uid = request[uid_key]
+        async with limit:
+            stats = await asyncio.to_thread(counts, core.DB_PATH, uid)
+        admin = uid == core.ADMIN_ID
+        row = core.get_sub(uid)
+        plan = "admin" if admin else row["plan"] if row else None
+        active = core.has_active_sub(uid)
+        exp = None
+        if row and row["expires_at"] and not admin:
+            try:
+                exp = datetime.fromisoformat(row["expires_at"]).astimezone()
+            except ValueError:
+                pass
+        days = max(0, math.ceil((exp.timestamp() - time.time()) / 86400)) if exp else 0
+        plans = [
+            dict(id=k, label=v[0], days=v[1], price=v[2])
+            for k, v in core.PLANS.items()
+            if core.can_buy(uid, k)
+        ]
+        name = {"admin": "Админ-доступ", "manual": "Вручную"}.get(
+            plan, core.PLANS.get(plan, ("Без тарифа",))[0]
+        )
+        return web.json_response(
+            dict(
+                active=active,
+                plan=plan,
+                label=name,
+                expires_at=exp.isoformat() if exp else None,
+                days_left=days,
+                period=core.PLANS[plan][1] if plan in core.PLANS else None,
+                trial_available=core.is_trial_available(uid),
+                plans=plans,
+                stats=stats,
+                active_connections=request[conn_key][1],
+                can_toggle=bool(request[conn_key][0]),
+                log_own=core.get_log_own(uid),
+            )
+        )
+
+    async def field(request, name):
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
+        try:
+            body = await request.json()
+        except (ValueError, LookupError, RecursionError):
+            raise web.HTTPBadRequest() from None
+        if not isinstance(body, dict) or set(body) != {name}:
+            raise web.HTTPBadRequest()
+        return body[name]
+
+    async def invoice(request):
+        uid = request[uid_key]
+        plan = await field(request, "plan")
+        if not isinstance(plan, str) or plan not in core.PLANS:
+            raise web.HTTPBadRequest()
+        if not core.can_buy(uid, plan):
+            raise web.HTTPConflict(text="Тариф недоступен. Обновите статус.")
+        try:
+            link = await bot.create_invoice_link(**core.invoice_args(uid, plan))
+        except (TelegramAPIError, TimeoutError):
+            raise web.HTTPBadGateway(
+                text="Telegram не выдал счёт. Попробуйте позже."
+            ) from None
+        return web.json_response({"invoice_link": link})
+
+    async def toggle(request):
+        uid = request[uid_key]
+        value = await field(request, "value")
+        if type(value) is not bool:
+            raise web.HTTPBadRequest()
+        if not request[conn_key][0]:
+            raise web.HTTPConflict(text="Сначала подключите бота.")
+        core.set_log_own(uid, value)
+        return web.json_response({"log_own": core.get_log_own(uid)})
+
+    app = web.Application(middlewares=[guard], client_max_size=4096)
+    app.on_response_prepare.append(headers)
+    app.add_routes(
+        [
+            web.get("/app", page),
+            web.get("/api/me", me),
+            web.post("/api/invoice", invoice),
+            web.post("/api/toggle_log_own", toggle),
+        ]
+    )
+    return app
+
+
+async def start_server(bot, core, port):
+    runner = web.AppRunner(create_app(bot, core), access_log=None)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "0.0.0.0", port).start()
+    except BaseException:
+        await runner.cleanup()
+        raise
+    return runner
