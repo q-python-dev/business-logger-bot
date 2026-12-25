@@ -121,3 +121,60 @@ class Growth(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(m.get_sub(902))
         await self.pay(902, "month", "retry")
         self.assertTrue(m.has_active_sub(901))
+
+    async def test_first_enabled_connection_and_purchase(self):
+        m.track_first_start(902, "/start " + m.invite_payload(901))
+        m.upsert_conn("one", 902, 902, False)
+        self.assertIsNone(m.get_sub(901))
+        before = m.datetime.now()
+        m.upsert_conn("one", 902, 902, True)
+        bonus = m.get_sub(901)
+        expiry = m.datetime.fromisoformat(bonus["expires_at"])
+        self.assertAlmostEqual((expiry - before).total_seconds(), 3 * 86400, delta=1)
+        self.assertEqual(bonus["trial_used"], 0)
+        m.migrate_db()
+        for key, enabled in [("one", True), ("one", False), ("two", True)]:
+            m.upsert_conn(key, 902, 902, enabled)
+        self.assertEqual(m.get_sub(901)["expires_at"], bonus["expires_at"])
+        await self.pay(902, "trial", "trial")
+        await self.pay(902, "month", "paid")
+        await self.pay(902, "year", "renewal")
+        self.assertEqual(m.datetime.fromisoformat(m.get_sub(901)["expires_at"]),
+                         expiry + m.timedelta(days=7))
+        bot = AsyncMock()
+        bot.me.return_value = SimpleNamespace(username="Ultra_Modex_bot")
+        await m.show_invites(bot, 901)
+        self.assertIn("Начислено дней — 10", bot.send_message.call_args.args[1])
+        self.assertIn("Бонусов за подключение — 1", bot.send_message.call_args.args[1])
+
+    async def test_payment_before_connection_and_two_friends(self):
+        expiry = m.activate_sub(901, "month", 30)
+        for uid in (902, 903):
+            m.track_first_start(uid, "/start " + m.invite_payload(901))
+        await self.pay(902, "half", "first")
+        for uid in (902, 903):
+            await m.on_connection(SimpleNamespace(id=str(uid), user=SimpleNamespace(id=uid),
+                                                  is_enabled=True), AsyncMock())
+        sub = m.get_sub(901)
+        self.assertEqual(sub["plan"], "month")
+        self.assertAlmostEqual((m.datetime.fromisoformat(sub["expires_at"]) - expiry).total_seconds(),
+                               20 * 86400, delta=1)
+
+    def test_connection_rollback(self):
+        m.track_first_start(902, "/start " + m.invite_payload(901))
+        with patch.object(m, "activate_sub", side_effect=m.sqlite3.Error):
+            with self.assertRaises(m.sqlite3.Error):
+                m.upsert_conn("one", 902, 902, True)
+        self.assertIsNone(m.get_conn("one"))
+        m.upsert_conn("one", 902, 902, True)
+        self.assertTrue(m.has_active_sub(901))
+
+    def test_no_retroactive_bonus(self):
+        m.track_first_start(902, "/start " + m.invite_payload(901))
+        with m.db:
+            m.db.execute("DROP TABLE referral_connections")
+            m.db.execute("UPDATE acquisition SET connected=1 WHERE owner_id=902")
+        m.migrate_db()
+        m.migrate_db()
+        m.upsert_conn("again", 902, 902, True)
+        self.assertIsNone(m.get_sub(901))
