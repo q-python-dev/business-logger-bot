@@ -152,6 +152,10 @@ def migrate_db():
         db.execute("""CREATE TABLE IF NOT EXISTS referral_connections(
             invitee INTEGER PRIMARY KEY REFERENCES referrals(invitee),
             days INTEGER NOT NULL CHECK(days > 0), rewarded_at INTEGER NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS promo_codes(
+            code TEXT PRIMARY KEY, days INTEGER NOT NULL, cap INTEGER NOT NULL, enabled INTEGER NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS promo_uses(
+            code TEXT NOT NULL, uid INTEGER NOT NULL, used_at INTEGER NOT NULL, PRIMARY KEY(code,uid))""")
         schema = """CREATE TABLE messages(
           owner_id INTEGER NOT NULL,chat_id INTEGER NOT NULL,message_id INTEGER NOT NULL,
           user_id INTEGER,username TEXT,date TEXT,text TEXT,media_type TEXT,file_path TEXT,
@@ -1499,8 +1503,73 @@ async def on_payment(msg: Message, bot: Bot):
 # ---------- админ: статистика и ручное управление ----------
 
 
+def promo_action(uid, args):
+    admin = bool(ADMIN_ID and uid == ADMIN_ID)
+    if admin and not args:
+        rows = db.execute("""SELECT p.code,p.days,p.cap,p.enabled,count(u.uid)
+            FROM promo_codes p LEFT JOIN promo_uses u ON p.code=u.code
+            GROUP BY p.code ORDER BY p.rowid DESC LIMIT 25""")
+        return "\n".join(["Создать: /promo START3 3 50 (код, дни, лимит)",
+                          "Отключить: /promo START3 off", "Последние 25 кодов:"] +
+                         [f"{c} · {d} дн. · {n}/{cap}" + ("" if on else " · отключён")
+                          for c,d,cap,on,n in rows])
+    if not args or not re.fullmatch(r"[a-zA-Z0-9_-]{3,32}", args[0]):
+        return "Введите /promo КОД (3–32 символа: латиница, цифры, _ или -)."
+    code = args[0].upper()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if admin:
+            if len(args)==2 and args[1].lower()=="off":
+                changed = db.execute("UPDATE promo_codes SET enabled=0 WHERE code=?", (code,))
+                return "Код отключён." if changed.rowcount else "Код не найден."
+            if len(args)!=3 or not all(re.fullmatch("[1-9][0-9]{0,5}", s) for s in args[1:]) or int(args[1])>365:
+                return "Пример: /promo START3 3 50. Дни 1–365, лимит 1–999999."
+            created = db.execute("INSERT OR IGNORE INTO promo_codes VALUES(?,?,?,1)",
+                                 (code,int(args[1]),int(args[2])))
+            return f"Создан /promo {code} · {args[1]} дн. · лимит {args[2]}" if created.rowcount else "Код уже существует."
+        if len(args)!=1:
+            return "Используйте /promo КОД"
+        row = db.execute("SELECT days,cap FROM promo_codes WHERE code=? AND enabled=1",(code,)).fetchone()
+        if not row:
+            return "Промокод не найден или отключён."
+        if db.execute("SELECT 1 FROM promo_uses WHERE code=? AND uid=?", (code,uid)).fetchone():
+            return "Вы уже использовали этот код."
+        if db.execute("SELECT count(*) FROM promo_uses WHERE code=?", (code,)).fetchone()[0]>=row[1]:
+            return "Лимит активаций исчерпан."
+        db.execute("INSERT INTO promo_uses VALUES(?,?,?)",(code,uid,int(time.time())))
+        extend_inviter(uid,row[0])
+        return f"✅ +{row[0]} дн. Подписка до {datetime.fromisoformat(get_sub(uid)['expires_at']):%d.%m.%Y %H:%M}."
+
+
+@dp.message(Command("promo"))
+async def cmd_promo(msg: Message):
+    if msg.chat.type == "private" and msg.from_user:
+        await msg.answer(promo_action(msg.from_user.id, msg.text.split()[1:]), parse_mode=None)
+
+
+def stats_summary():
+    since = int(time.time()) - 86400
+    starts, recent, connected = db.execute(
+        "SELECT count(*),coalesce(sum(started>=?),0),count(connected) FROM acquisition", (since,)
+    ).fetchone()
+    sales, buyers, stars, today = db.execute(
+        "SELECT count(*),count(DISTINCT owner_id),coalesce(sum(stars),0),coalesce(sum(paid_at>=?),0) FROM charges",
+        (since,)).fetchone()
+    subs = db.execute("SELECT count(*) FROM subscriptions WHERE owner_id<>? AND expires_at>?",
+                      (ADMIN_ID,datetime.now().isoformat())).fetchone()[0]
+    uses = db.execute("SELECT count(*) FROM promo_uses").fetchone()[0]
+    return [f"Первые запуски с начала учёта: {starts} (24 ч: {recent})",
+            f"Из них подключились: {connected}",
+            f"Активные подписки с бонусами и пробными: {subs}",
+            f"Покупки: {sales} (24 ч: {today}) · покупателей: {buyers}",
+            f"Получено до вычетов: {stars} ⭐",
+            f"Активации промокодов: {uses} · /promo"]
+
+
 @dp.message(Command("stats"))
 async def cmd_stats(msg: Message):
+    if msg.chat.type != "private":
+        return
     if not ADMIN_ID or msg.from_user.id != ADMIN_ID:
         return
     conns = db.execute(
@@ -1510,6 +1579,7 @@ async def cmd_stats(msg: Message):
     active = sum(1 for c in conns if c["enabled"])
     lines = [
         "<b>📈 Статистика бота</b>",
+        *stats_summary(),
         f"Всего подключений: <b>{len(conns)}</b>",
         f"Активных: <b>{active}</b>",
         "",
@@ -1857,6 +1927,7 @@ async def set_commands(bot: Bot):
     )
 
     public_cmds = [
+        BotCommand(command="promo", description="Промокоды"),
         BotCommand(command="start", description="Запуск и инструкция"),
         BotCommand(command="menu", description="Главное меню"),
         BotCommand(command="invite", description="Пригласить друзей"),
@@ -1908,3 +1979,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
