@@ -85,12 +85,17 @@ def create_app(bot, core):
         return await handler(request)
 
     async def headers(request, response):
+        policy = "default-src 'none'; base-uri 'none'; form-action 'none'"
+        if request.path == "/":
+            policy += "; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+        elif request.path == "/app":
+            policy += "; script-src 'unsafe-inline' https://telegram.org; style-src 'unsafe-inline'; connect-src 'self'"
         response.headers.update(
             {
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
                 "Referrer-Policy": "no-referrer",
-                "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline' https://telegram.org; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'",
+                "Content-Security-Policy": policy,
             }
         )
 
