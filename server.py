@@ -257,6 +257,10 @@ def create_app(bot, core):
             WHERE u.uid=? ORDER BY stamp DESC LIMIT 50""", (uid,uid,uid))
         return web.json_response(dict(series=series,history=[dict(r) for r in history],**core.preferences(uid)))
 
+    async def offers_seen(request):
+        core.mark_funnel(request[uid_key], "offers")
+        return web.json_response({"ok": True})
+
     async def invoice(request):
         uid = request[uid_key]
         plan = await field(request, "plan")
@@ -270,6 +274,7 @@ def create_app(bot, core):
             raise web.HTTPBadGateway(
                 text="Telegram не выдал счёт. Попробуйте позже."
             ) from None
+        core.mark_funnel(uid, "invoice")
         return web.json_response({"invoice_link": link})
 
     async def toggle(request):
@@ -295,6 +300,7 @@ def create_app(bot, core):
             web.post("/api/keep", keep),
             web.post("/api/reminders", reminders),
             web.get("/api/growth", growth),
+            web.post("/api/offers_seen", offers_seen),
             web.post("/api/invoice", invoice),
             web.post("/api/toggle_log_own", toggle),
         ]

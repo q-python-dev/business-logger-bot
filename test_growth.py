@@ -207,6 +207,13 @@ class Growth(unittest.IsolatedAsyncioTestCase):
             m.upsert_conn("owner", 801, 801, True)
             m.track_first_start(802, "/start " + m.invite_payload(801))
             m.upsert_conn("friend", 802, 802, True)
+            self.assertEqual((await client.post("/api/offers_seen")).status, 401)
+            self.assertEqual((await client.post("/api/offers_seen", headers=headers(802))).status, 200)
+            bot.create_invoice_link.return_value = "https://t.me/$test"
+            response = await client.post("/api/invoice", headers=headers(802), json={"plan":"month"})
+            self.assertEqual(response.status, 200)
+            self.assertEqual(m.funnel_counts()["offers"], 1)
+            self.assertEqual(m.funnel_counts()["invoice"], 1)
             await self.pay(802, "month", "paid")
             owner = await (await client.get(url + "?uid=77", headers=headers(801))).json()
             self.assertEqual((owner["invited"], owner["connected"], owner["days"]), (1, 1, 10))
@@ -335,3 +342,30 @@ class Growth(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(file.exists())
             self.assertIsNotNone(m.get_msg(802,12,1))
             self.assertIsNotNone(m.get_msg(801,12,2))
+
+    async def test_funnel(self):
+        for uid in (77, 800, 801, 801):
+            m.track_first_start(uid, "/start")
+        m.upsert_conn("new", 801, 801, True)
+        bot = AsyncMock()
+        await m.show_sub_menu(bot, 801, 801)
+        for _ in range(2):
+            m.mark_funnel(801, "guide")
+            await m.send_invoice_for(bot, 801, 801, "month")
+        bot.send_invoice.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            await m.send_invoice_for(bot, 800, 800, "month")
+        await self.pay(801, "month", "paid")
+        await self.pay(801, "month", "renew")
+        self.assertEqual(m.funnel_counts(), dict(starts=2, guide=1, connected=1, offers=1,
+                                                invoice=1, buyers=1, paid_invoice=1))
+        with m.db:
+            m.db.execute("UPDATE acquisition SET started=started-864000 WHERE owner_id=800")
+        msg = SimpleNamespace(text="/funnel 7", chat=SimpleNamespace(type="private"),
+                              from_user=SimpleNamespace(id=801), answer=AsyncMock())
+        await m.cmd_funnel(msg)
+        msg.answer.assert_not_awaited()
+        msg.from_user.id = 77
+        await m.cmd_funnel(msg)
+        self.assertIn("Первый запуск — 1", msg.answer.await_args.args[0])
+        self.assertIn("Оплатили — 1 (100.0%)", msg.answer.await_args.args[0])

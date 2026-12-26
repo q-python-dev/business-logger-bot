@@ -683,6 +683,16 @@
         if (tg?.isVersionAtLeast?.("6.1")) tg.openTelegramLink(share);
         else window.location.href = share;
       };
+      let offersObserver;
+      function watchOffers() {
+        if (offersObserver || !window.IntersectionObserver) return;
+        offersObserver = new IntersectionObserver(entries => {
+          if (!entries.some(entry => entry.isIntersecting)) return;
+          offersObserver.disconnect();
+          api("offers_seen", {}).catch(() => { offersObserver = null; });
+        });
+        offersObserver.observe(el("choices"));
+      }
       async function refresh() {
         const s = (state = await api("me"));
         const admin = s.plan === "admin";
@@ -735,6 +745,7 @@
         }
         for (const id of ["total", "deleted", "view_once"])
           el(id).textContent = s.stats[id].toLocaleString("ru-RU");
+        if (!admin && s.plans.length) watchOffers();
         el("connections").textContent = s.active_connections;
         el("toggle").setAttribute("aria-checked", s.log_own);
         el("hint").textContent = s.can_toggle
