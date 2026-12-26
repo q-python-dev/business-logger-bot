@@ -369,3 +369,55 @@ class Growth(unittest.IsolatedAsyncioTestCase):
         await m.cmd_funnel(msg)
         self.assertIn("Первый запуск — 1", msg.answer.await_args.args[0])
         self.assertIn("Оплатили — 1 (100.0%)", msg.answer.await_args.args[0])
+
+    async def test_rich_start(self):
+        import json
+        from aiogram.methods import SendRichMessage
+        from aiogram.types import RichMessage
+
+        bot = AsyncMock()
+        bot.me.return_value = SimpleNamespace(username="Ultra_Modex_bot")
+        with patch.object(m, "WEBAPP_URL", "https://example.org"), patch.object(m, "WELCOME_VIDEO_URL", ""):
+            await m.send_welcome(bot, 802, "Ultra_Modex_bot")
+            method = SendRichMessage(**bot.send_rich_message.await_args.kwargs)
+            self.assertIsNone(method.reply_markup)
+            files = {}
+            async with m.Bot("123456:test") as client:
+                body = json.loads(client.session.prepare_value(method.rich_message, bot=client, files=files))
+            blocks = body["blocks"]
+            self.assertEqual(blocks[0]["type"], "animation")
+            self.assertIn(blocks[0]["animation"]["media"].removeprefix("attach://"), files)
+            rows = [b["buttons"] for b in blocks if b["type"] == "buttons"]
+            self.assertEqual([len(row) for row in rows], [1, 2, 2, 1])
+            self.assertEqual(rows[0][0]["style"], "success")
+            self.assertEqual(rows[0][0]["web_app"]["url"], "https://example.org/app")
+            self.assertEqual([b["callback_data"] for row in rows[1:] for b in row],
+                             ["setup", "sub_menu", "invite", "full_help", "journal"])
+            blocks[0]["animation"] = dict(file_id="abc", file_unique_id="xyz",
+                                          width=1920, height=1080, duration=7)
+            msg = SimpleNamespace(rich_message=RichMessage.model_validate(body),
+                                  edit_text=AsyncMock(), chat=SimpleNamespace(type="private"))
+            cb = SimpleNamespace(from_user=SimpleNamespace(id=802), message=msg,
+                                 answer=AsyncMock(), data="setup")
+            await m.setup_panel(cb, bot)
+            setup = msg.edit_text.await_args.kwargs["rich_message"]
+            self.assertEqual(setup.blocks[0].animation.media, "abc")
+            self.assertTrue(any(b.copy_text for r in setup.blocks if r.type == "buttons" for b in r.buttons))
+            await m.cb_invite(cb, bot)
+            self.assertIn(m.invite_payload(802), str(msg.edit_text.await_args))
+            await m.home(cb, bot)
+            self.assertEqual(msg.edit_text.await_args.kwargs["rich_message"].blocks[-1].buttons[0].callback_data,
+                             "journal")
+            bot.send_animation.assert_not_awaited()
+
+    async def test_rich_start_fallbacks(self):
+        bot = AsyncMock()
+        with patch.object(m, "WEBAPP_URL", ""), patch.object(m, "WELCOME_VIDEO_URL", ""), \
+             patch.object(m, "WELCOME_VIDEO_PATH", "missing"), patch.object(m, "ensure_card", return_value="card.png"):
+            await m.send_welcome(bot, 803, "Ultra_Modex_bot")
+            content = bot.send_rich_message.await_args.kwargs["rich_message"]
+            self.assertEqual(content.blocks[0].type, "photo")
+            self.assertEqual(content.blocks[-4].buttons[0].callback_data, "menu_last")
+            bot.send_rich_message.side_effect = m.TelegramNotFound(method=None, message="unknown method")
+            await m.send_welcome(bot, 803, "Ultra_Modex_bot")
+            bot.send_photo.assert_awaited_once()
