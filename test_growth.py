@@ -218,5 +218,34 @@ class Growth(unittest.IsolatedAsyncioTestCase):
             admin = await (await client.get(url, headers=headers(77))).json()
             self.assertNotIn("url", admin)
             self.assertEqual(admin["report"], [dict(label=m.SOURCES["share"], starts=1,
-                                                     connected=1, buyers=1, stars=75)])
+                                                     connected=1, buyers=1, stars=75, commission=None)])
             self.assertIn("https://t.me/Ultra_Modex_bot?start=ig", [o["url"] for o in admin["sources"]])
+            page = await client.get("/")
+            self.assertEqual(page.status, 200)
+            body = await page.text()
+            self.assertIn("start=site", body)
+            self.assertNotIn(token, body)
+            self.assertEqual((await client.get("/api/me")).status, 401)
+
+    async def test_partner(self):
+        admin = SimpleNamespace(from_user=SimpleNamespace(id=77), chat=SimpleNamespace(type="private"),
+                                text="/partner add 901", answer=AsyncMock())
+        bot = AsyncMock()
+        bot.me.return_value = SimpleNamespace(username="Ultra_Modex_bot")
+        await m.cmd_partner(admin, bot)
+        source = m.partner_stats(901)["source"]
+        await m.cmd_partner(admin, bot)
+        self.assertEqual(m.partner_stats(901)["source"], source)
+        m.track_first_start(901, "/start " + source)
+        m.track_first_start(902, "/start " + source)
+        m.track_first_start(903, "/start site")
+        m.track_first_start(903, "/start " + source)
+        await self.pay(902, "trial", "a")
+        await self.pay(902, "month", "b")
+        await self.pay(902, "month", "b")
+        await self.pay(903, "month", "c")
+        row = m.partner_stats(901)
+        self.assertEqual((row["starts"],row["buyers"],row["stars"],row["hundredths"]), (1,1,88,1760))
+        admin.text="/partner off 901"
+        await m.cmd_partner(admin, bot)
+        self.assertIsNone(m.partner_stats(901))

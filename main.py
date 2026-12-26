@@ -142,6 +142,10 @@ def migrate_db():
         db.execute("""CREATE TABLE IF NOT EXISTS acquisition(
             owner_id INTEGER PRIMARY KEY, source TEXT NOT NULL,
             started INTEGER NOT NULL, connected INTEGER)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS partners(
+            owner_id INTEGER PRIMARY KEY, source TEXT UNIQUE NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL)""")
+        db.execute("CREATE INDEX IF NOT EXISTS acq_by_source ON acquisition(source)")
         db.execute("""CREATE TABLE IF NOT EXISTS invite_codes(
             owner_id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE)""")
         db.execute("""CREATE TABLE IF NOT EXISTS referrals(
@@ -1043,7 +1047,7 @@ SOURCES = {
     "ig": "Instagram", "yt": "YouTube", "share": "Поделились",
     "partner01": "Партнёр 01", "partner02": "Партнёр 02",
     "partner03": "Партнёр 03", "radar": "Product Radar",
-    "catalog": "Каталоги",
+    "catalog": "Каталоги", "site": "Сайт",
     "direct": "Без метки",
 }
 
@@ -1053,6 +1057,11 @@ def track_first_start(uid, text):
         return
     args = (text or "").split()
     source = args[1] if len(args) == 2 and args[1] in SOURCES else "direct"
+    if len(args) == 2 and args[1].startswith("p_"):
+        partner = db.execute("SELECT owner_id FROM partners WHERE source=? AND enabled=1",
+                             (args[1],)).fetchone()
+        if partner and partner[0] != uid:
+            source = args[1]
     inviter = None
     if len(args) == 2 and args[1].startswith("ref_"):
         row = db.execute("SELECT owner_id FROM invite_codes WHERE code=?",
@@ -1155,6 +1164,67 @@ async def cb_invite(cb: CallbackQuery, bot: Bot):
         await show_invites(bot, cb.from_user.id, cb)
 
 
+PARTNER_PERCENT = 20
+
+
+def partner_stats(uid):
+    row = db.execute("""
+        SELECT p.source, COUNT(DISTINCT a.owner_id) starts,
+               COUNT(DISTINCT CASE WHEN a.connected IS NOT NULL THEN a.owner_id END) connected,
+               COUNT(DISTINCT c.owner_id) buyers, COALESCE(SUM(c.stars),0) stars
+        FROM partners p LEFT JOIN acquisition a ON a.source=p.source
+        LEFT JOIN charges c ON c.owner_id=a.owner_id
+        WHERE p.owner_id=? AND p.enabled=1 GROUP BY p.source
+    """, (uid,)).fetchone()
+    if not row:
+        return None
+    return dict(row, percent=PARTNER_PERCENT, hundredths=row["stars"] * PARTNER_PERCENT)
+
+
+def partner_labels(active_only=False):
+    return {r[0]: f"Партнёр {r[1]}" + ("" if r[2] else " (выкл.)")
+            for r in db.execute("SELECT source,owner_id,enabled FROM partners")
+            if not active_only or r[2]}
+
+
+@dp.message(Command("partner"))
+async def cmd_partner(msg: Message, bot: Bot):
+    if msg.chat.type != "private" or not msg.from_user:
+        return
+    uid = msg.from_user.id
+    if uid == ADMIN_ID:
+        args = msg.text.split()
+        if (len(args) != 3 or args[1] not in ("add", "off")
+                or not re.fullmatch(r"[1-9][0-9]{0,15}", args[2])
+                or int(args[2]) >= 2**52 or int(args[2]) == ADMIN_ID):
+            return await msg.answer("Подключить: /partner add ID\nОтключить: /partner off ID\n"
+                                    "Партнёр узнает свой ID по команде /partner. Отчёт — /traffic.")
+        uid = int(args[2])
+        with db:
+            if args[1] == "off":
+                changed = db.execute("UPDATE partners SET enabled=0 WHERE owner_id=?", (uid,)).rowcount
+            else:
+                db.execute("""INSERT INTO partners(owner_id,source,created_at) VALUES(?,?,?)
+                              ON CONFLICT(owner_id) DO UPDATE SET enabled=1""",
+                           (uid, "p_" + uuid.uuid4().hex, int(time.time())))
+        if args[1] == "off":
+            return await msg.answer("Доступ и новые переходы отключены. История сохранена."
+                                    if changed else "Партнёр не найден.")
+    data = partner_stats(uid)
+    if not data:
+        return await msg.answer(f"Ваш Telegram ID — {uid}. Для подключения передайте его администратору.")
+    link = f"https://t.me/{(await bot.me()).username}?start={data['source']}"
+    whole, part = divmod(data["hundredths"], 100)
+    await msg.answer(
+        f"Партнёрская ссылка · {data['percent']}%\n{link}\n\n"
+        f"Запуски: {data['starts']} · Подключились: {data['connected']}\n"
+        f"Покупатели: {data['buyers']} · Покупки: {data['stars']} ⭐\n"
+        f"Расчётная доля: {whole},{part:02d} ⭐ до сверки возвратов. "
+        "Автоматических выплат нет. Условия согласуются до публикации.",
+        disable_web_page_preview=True,
+    )
+
+
 def acquisition_report():
     return db.execute("""
         WITH payments AS (
@@ -1172,8 +1242,9 @@ async def cmd_traffic(msg: Message, bot: Bot):
     if not ADMIN_ID or msg.from_user.id != ADMIN_ID:
         return
     lines = ["📊 С установки обновления", "Старты / подключились / покупатели / ⭐"]
+    labels = {**SOURCES, **partner_labels()}
     for row in acquisition_report():
-        lines.append(f"{SOURCES[row['source']]} — {row['starts']} / {row['connected']} / {row['buyers']} / {row['stars']}")
+        lines.append(f"{labels.get(row['source'], 'Без метки')} — {row['starts']} / {row['connected']} / {row['buyers']} / {row['stars']}")
     if len(lines) == 2:
         lines.append("Новых запусков пока нет.")
     name = (await bot.me()).username
@@ -1181,7 +1252,10 @@ async def cmd_traffic(msg: Message, bot: Bot):
     for code, label in SOURCES.items():
         if code != "direct":
             lines.append(f"{label} → https://t.me/{name}?start={code}")
-    await msg.answer("\n".join(lines), disable_web_page_preview=True)
+    if WEBAPP_URL:
+        lines.append(f"Сайт → {WEBAPP_URL}/")
+    for offset in range(0, len(lines), 32):
+        await msg.answer("\n".join(lines[offset:offset+32]), disable_web_page_preview=True)
 
 
 @dp.message(Command("start"))

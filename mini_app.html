@@ -321,6 +321,17 @@
         <section id="growth" hidden>
           <small id="loading" role="status"></small>
           <div id="growthData" hidden>
+            <div id="partnerPanel" hidden>
+              <h2>Партнёрский кабинет</h2>
+              <small id="partnerStats"></small>
+              <p id="commission"></p>
+              <small>Предварительно, до сверки возвратов. Автоматических выплат нет.</small>
+              <label for="linkType">Какая ссылка нужна?</label>
+              <select id="linkType">
+                <option value="partner">Партнёрская · 20%</option>
+                <option value="friends">Для друзей · бонусные дни</option>
+              </select>
+            </div>
             <div id="personal">
               <h2 id="bonusTitle"></h2>
               <small>Друг должен впервые запустить бота по вашей ссылке и подключить его к аккаунту. Бонус придёт один раз, даже без покупки.</small>
@@ -342,6 +353,7 @@
                 <div><b id="buyers"></b><small>Покупатели</small></div>
               </div>
               <div id="report"></div>
+              <a id="visitSite" style="color:var(--accent);display:block;margin:14px 0" target="_blank" rel="noopener" hidden>Открыть сайт ↗</a>
               <label for="channel">Площадка для размещения</label>
               <select id="channel"></select>
             </div>
@@ -479,9 +491,12 @@
           el("loading").textContent = "";
         }
         const admin = Array.isArray(data.report);
+        el("partnerPanel").hidden = true;
         el("personal").hidden = admin;
         el("adminPanel").hidden = !admin;
         if (admin) {
+          el("visitSite").hidden = !data.site;
+          if (data.site) el("visitSite").href = data.site + "/";
           const total = key => data.report.reduce((sum, item) => sum + item[key], 0);
           el("starts").textContent = total("starts");
           el("linked").textContent = total("connected");
@@ -494,6 +509,8 @@
             row.textContent = r.label + " · " + r.stars + " ⭐";
             const info = document.createElement("small");
             info.textContent = "Запуски " + r.starts + " · Подключили " + r.connected + " · Купили " + r.buyers;
+            if (r.commission != null)
+              info.textContent += " · Доля до сверки " + (r.commission / 100).toFixed(2) + " ⭐";
             row.append(info);
             report.append(row);
           }
@@ -508,7 +525,19 @@
           el("connected").textContent = data.connected;
           el("earned").textContent = data.days;
           el("rewards").textContent = data.purchases.map(p => p.label + " +" + p.days + " дн.").join(" · ");
-          setLink(data.url);
+          if (data.partner) {
+            const p = data.partner;
+            el("partnerPanel").hidden = false;
+            el("partnerStats").textContent = "Запуски " + p.starts + " · Подключили " + p.connected +
+              " · Купили " + p.buyers + " · Сумма " + p.stars + " ⭐";
+            el("commission").textContent = "Доля " + p.percent + "% · " + (p.hundredths / 100).toFixed(2) + " ⭐";
+            const picker = el("linkType");
+            picker.onchange = () => {
+              el("personal").hidden = picker.value === "partner";
+              setLink(el("personal").hidden ? p.url : data.url);
+            };
+            picker.onchange();
+          } else setLink(data.url);
         }
         el("growthData").hidden = false;
       }
