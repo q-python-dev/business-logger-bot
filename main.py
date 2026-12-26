@@ -153,6 +153,9 @@ def migrate_db():
             owner_id INTEGER PRIMARY KEY, starts INTEGER NOT NULL DEFAULT 0,
             wins INTEGER NOT NULL DEFAULT 0, best INTEGER NOT NULL DEFAULT 0,
             redemption TEXT UNIQUE)""")
+        if "discount" not in {r["name"] for r in db.execute("PRAGMA table_info(game_stats)")}:
+            db.execute("ALTER TABLE game_stats ADD COLUMN discount INTEGER NOT NULL DEFAULT 0")
+            db.execute("UPDATE game_stats SET discount=20 WHERE wins>0")
         db.execute("""CREATE TABLE IF NOT EXISTS game_checkout(
             owner_id INTEGER PRIMARY KEY, query_id TEXT NOT NULL, until_ts INTEGER NOT NULL)""")
         db.execute("""CREATE TABLE IF NOT EXISTS acquisition(
@@ -1678,12 +1681,17 @@ async def cb_clear(cb: CallbackQuery):
 # ---------- подписка: меню и оплата ----------
 
 
-GAME_GOAL = 20
+GAME_LEVELS = {
+    "easy": dict(label="Легко", goal=20, percent=20, lifetime=1700),
+    "medium": dict(label="Средне", goal=22, percent=25, lifetime=1200),
+    "hard": dict(label="Сложно", goal=24, percent=30, lifetime=850),
+}
+GAME_GOAL = GAME_LEVELS["easy"]["goal"]
 MAIN_PLANS = ("month", "half", "year")
 
 
 def game_status(uid):
-    row = db.execute("SELECT best, wins, redemption FROM game_stats WHERE owner_id=?", (uid,)).fetchone()
+    row = db.execute("SELECT best, wins, redemption, discount FROM game_stats WHERE owner_id=?", (uid,)).fetchone()
     paid = db.execute("SELECT 1 FROM charges WHERE owner_id=? AND plan IN ('month','half','year') LIMIT 1",
                       (uid,)).fetchone()
     sub = get_sub(uid)
@@ -1697,7 +1705,8 @@ def game_status(uid):
         reward = "ready"
     else:
         reward = "available"
-    return dict(best=row["best"] if row else 0, reward=reward, goal=GAME_GOAL)
+    return dict(best=row["best"] if row else 0, reward=reward, goal=GAME_GOAL,
+                discount=row["discount"] if reward == "ready" else 0, levels=GAME_LEVELS)
 
 
 def game_start(uid):
@@ -1706,21 +1715,26 @@ def game_start(uid):
                       ON CONFLICT(owner_id) DO UPDATE SET starts=starts+1""", (uid,))
 
 
-def game_finish(uid, score):
-    won = score >= GAME_GOAL
+def game_finish(uid, score, level="easy"):
+    rules = GAME_LEVELS[level]
+    won = score >= rules["goal"]
     with db:
-        db.execute("UPDATE game_stats SET best=max(best,?), wins=wins+? WHERE owner_id=?",
-                   (score, int(won), uid))
-    return dict(score=score, won=won, **game_status(uid))
+        db.execute("""UPDATE game_stats SET best=max(best,?), wins=wins+?,
+                   discount=max(discount,?) WHERE owner_id=?""",
+                   (score, int(won), rules["percent"] if won else 0, uid))
+    status = game_status(uid)
+    status.update(score=score, won=won, goal=rules["goal"])
+    return status
 
 
-def game_price(plan):
-    return PLANS[plan][2] * 80 // 100
+def game_price(plan, percent):
+    # Round the price down to whole Stars in the player's favour.
+    return PLANS[plan][2] * (100 - percent) // 100
 
 
 def plan_price(plan, game):
     if plan in MAIN_PLANS and game["reward"] == "ready":
-        return game_price(plan)
+        return game_price(plan, game["discount"])
     return PLANS[plan][2]
 
 
@@ -1742,7 +1756,7 @@ async def show_sub_menu(bot: Bot, chat_id: int, uid: int, cb=None):
         )
         game = game_status(uid)
         if game["reward"] == "ready":
-            lines.append("🎮 Скидка 20% учтена в ценах основных тарифов. Действует на одну покупку.")
+            lines.append(f"🎮 Скидка {game['discount']}% учтена в ценах основных тарифов. Действует на одну покупку.")
         for plan, (label, days, _) in PLANS.items():
             price = plan_price(plan, game)
             if plan == "trial" and not is_trial_available(uid):
@@ -1792,8 +1806,9 @@ def can_buy(uid, plan):
 
 def invoice_args(owner_id, plan):
     label, days, regular = PLANS[plan]
-    price = plan_price(plan, game_status(owner_id))
-    suffix = ":game20" if price != regular else ""
+    game = game_status(owner_id)
+    price = plan_price(plan, game)
+    suffix = f":game{game['discount']}" if price != regular else ""
     return dict(
         title=f"Ultra Modex · {label}",
         description=f"Одноразовые медиа · {days} дн. Без автопродления.",
@@ -1845,9 +1860,12 @@ def payment_plan(payment, uid):
         return None
     if payment.invoice_payload == f"{plan}:{uid}" and payment.total_amount == PLANS[plan][2]:
         return plan
-    if (plan in MAIN_PLANS and payment.invoice_payload == f"{plan}:{uid}:game20"
-            and payment.total_amount == game_price(plan)):
-        return plan
+    if plan in MAIN_PLANS:
+        for rules in GAME_LEVELS.values():
+            percent = rules["percent"]
+            if (payment.invoice_payload == f"{plan}:{uid}:game{percent}"
+                    and payment.total_amount == game_price(plan, percent)):
+                return plan
     return None
 
 
@@ -1893,8 +1911,9 @@ async def on_payment(msg: Message, bot: Bot):
             "Не удалось сверить платёж. Сохраните квитанцию и обратитесь в /paysupport."
         )
     with db:
-        discounted = sp.invoice_payload.endswith(":game20")
-        invalid_reward = discounted and game_status(uid)["reward"] != "ready"
+        discounted = sp.invoice_payload != f"{plan}:{uid}"
+        # A player may improve the discount after an earlier checkout was approved.
+        invalid_reward = discounted and int(sp.invoice_payload.split(":game")[1]) > game_status(uid)["discount"]
         inserted = db.execute(
             "INSERT INTO charges VALUES(?,?,?,?,?) ON CONFLICT(charge_id) DO NOTHING",
             (

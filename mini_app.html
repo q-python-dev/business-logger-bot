@@ -303,6 +303,10 @@
       #arcade h2 {margin:9px 0 4px; font-size:clamp(18px,5vw,22px); letter-spacing:-.6px}
       #arcade small {color:#cedae9}
       #arcade .row small {font-variant-numeric:tabular-nums; color:#89ffdf}
+      #levels {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:14px 0}
+      #levels button {padding:9px 0;display:grid;justify-items:center;justify-content:center;gap:3px;font-size:13px}
+      #levels button[aria-pressed=true] {border-color:#84f7d1;color:#84f7d1;background:#84f7d114}
+      #levels b {font-size:18px}
       #arcLabel {font-size:12px; color:#92ffdf; font-weight:750; letter-spacing:1px}
       #arcade .row:last-child {margin-top:16px}
       #play, #again, #useReward {background:#84f7d1; color:#0d2430; border:0; justify-content:center}
@@ -458,12 +462,13 @@
         <section id="arcade" hidden>
           <div class="row"><b id="arcLabel">МИНИ-ИГРА</b><small id="record"></small></div>
           <h2>Поймай сообщение</h2>
+          <div id="levels" role="group" aria-label="Сложность"></div>
           <small id="rewardText"></small>
           <div class="row"><small>20 секунд · Бесплатно</small><button id="play">Играть →</button></div>
         </section>
         <section id="offers">
           <h2 id="action"></h2>
-          <div id="prize" hidden>−20% на один основной тариф</div>
+          <div id="prize" hidden></div>
           <div id="choices"></div>
           <small class="note"
             >Разовая оплата в Telegram Stars. При продлении дни прибавятся к
@@ -550,19 +555,33 @@
         busy = false;
       let currentRound = null, audioCtx, sounds = true;
       const arena = el("arena");
+      let difficulty = "easy";
       function renderGame(game) {
         el("arcade").hidden = !game;
         if (!game) return;
         el("record").textContent = "Рекорд · " + game.best;
-        el("goal").textContent = game.goal;
-        el("arcLabel").textContent = game.reward === "ready" ? "−20% АКТИВНО" : "МИНИ-ИГРА";
+        const rules = game.levels[difficulty];
+        const eligible = ["ready","available"].includes(game.reward);
+        el("levels").replaceChildren();
+        for (const [id, mode] of Object.entries(game.levels)) {
+          const btn = document.createElement("button"), value = document.createElement("b");
+          btn.setAttribute("aria-pressed", String(id === difficulty));
+          value.textContent = eligible ? "−" + mode.percent + "%" : mode.goal + " очк.";
+          btn.append(mode.label, value);
+          btn.onclick = () => { difficulty = id; renderGame(game); };
+          el("levels").append(btn);
+        }
+        el("goal").textContent = rules.goal;
+        el("prize").textContent = "−" + game.discount + "% на один основной тариф";
+        el("arcLabel").textContent = game.reward === "ready" ? "−" + game.discount + "% АКТИВНО" : "МИНИ-ИГРА";
         el("rewardText").textContent = {
           admin: "Играй на рекорд. У администратора уже есть полный доступ.",
           used: "Скидка использована. Сможешь побить свой рекорд?",
           ineligible: "Играй на рекорд. Бонус доступен до первой покупки основного тарифа.",
-          available: "Набери " + game.goal + " очков и получи −20% на первую подписку от месяца. Попытки без ограничений.",
-          ready: "Цены уже снижены. Пробный тариф не расходует скидку."
+          available: "Скидка на первую подписку от месяца. Попытки без ограничений.",
+          ready: rules.percent > game.discount ? "Улучши скидку до " + rules.percent + "%. Лучшая скидка сохранится." : "Лучшая скидка сохранится. Пробный тариф её не расходует."
         }[game.reward];
+        el("rewardText").prepend("Цель — " + rules.goal + " очк. ");
         el("prize").hidden = game.reward !== "ready";
       }
       function feedback(good) {
@@ -628,7 +647,7 @@
           const data = await api("game/action", {event:{token:r.token, finish:true}});
           if (r !== currentRound) return;
           const ready = data.reward === "ready";
-          const prize = ready ? "Скидка 20% доступна на одну покупку основного тарифа." : "";
+          const prize = ready ? "Скидка " + data.discount + "% доступна на одну покупку основного тарифа." : "";
           const summary = data.won ? "Победа!" : "Ещё попытка?";
           const missing = data.won ? "" : "До цели не хватило " + (data.goal-data.score) + ". ";
           const note = "Счёт — " + data.score + ". Рекорд — " + data.best + ". " + missing + prize +
@@ -649,6 +668,7 @@
         const good = item.value > 0;
         b.className = good ? "target" : "target bad";
         chip.textContent = good ? "+1" : "−1";
+        chip.style.animationDuration = (item.until - item.at) + "ms";
         b.append(chip);
         slot.replaceChildren(b);
         b.onclick = () => {
@@ -715,8 +735,9 @@
         r.counter.textContent="…";
         el("field").append(r.counter);
         try {
-          const init=await api("game/start", {});
+          const init=await api("game/start", {level:difficulty});
           if (r !== currentRound) return;
+          el("goal").textContent = init.goal;
           Object.assign(r, init, {zero:performance.now()+init.countdown});
           animateRound(r);
         } catch(err) {
