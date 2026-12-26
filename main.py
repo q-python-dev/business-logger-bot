@@ -152,6 +152,10 @@ def migrate_db():
         db.execute("""CREATE TABLE IF NOT EXISTS referral_connections(
             invitee INTEGER PRIMARY KEY REFERENCES referrals(invitee),
             days INTEGER NOT NULL CHECK(days > 0), rewarded_at INTEGER NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS promo_codes(
+            code TEXT PRIMARY KEY, days INTEGER NOT NULL, cap INTEGER NOT NULL, enabled INTEGER NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS promo_uses(
+            code TEXT NOT NULL, uid INTEGER NOT NULL, used_at INTEGER NOT NULL, PRIMARY KEY(code,uid))""")
         schema = """CREATE TABLE messages(
           owner_id INTEGER NOT NULL,chat_id INTEGER NOT NULL,message_id INTEGER NOT NULL,
           user_id INTEGER,username TEXT,date TEXT,text TEXT,media_type TEXT,file_path TEXT,
@@ -770,6 +774,7 @@ def start_inline(bot_username: str, owner_id=None):
         )
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            nav("📊 Журнал и настройки", "journal"),
             [copy_btn],
             [InlineKeyboardButton(text="🎬 Как это работает", callback_data="welcome")],
             [InlineKeyboardButton(text="💎 Подписка", callback_data="sub_menu")],
@@ -805,6 +810,7 @@ def menu_inline(owner_id: int):
             [InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help")],
             [InlineKeyboardButton(text="🧹 Очистить базу", callback_data="menu_clear")],
             [support_button()],
+            nav("‹ Главное меню", "home"),
         ]
     )
 
@@ -954,11 +960,58 @@ async def send_card(bot, chat_id, username, caption, kb):
     return await bot.send_message(chat_id, caption, parse_mode="HTML", reply_markup=kb)
 
 
+HOME = (
+    "<b>Ultra Modex · Главное меню</b>\n\n"
+    "Получайте уведомления об изменениях и удалениях в подключённых чатах.\n\n"
+    "Начните с кнопки «Инструкция». Если бот уже подключён, откройте журнал."
+)
+
+
+def nav(label, action):
+    return [InlineKeyboardButton(text=label, callback_data=action)]
+
+
+async def panel(cb, text, reply_markup=None, back="home"):
+    from aiogram.exceptions import TelegramBadRequest
+    msg = cb.message
+    rows = list(reply_markup.inline_keyboard) if reply_markup else []
+    if back:
+        if back == "home" and msg.reply_markup and any(
+            b.callback_data == "menu_status" for row in msg.reply_markup.inline_keyboard for b in row
+        ):
+            back = "journal"
+        rows.append(nav("‹ Назад", back))
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    try:
+        if msg.animation or msg.photo or msg.video or msg.document:
+            await msg.edit_caption(caption=text, parse_mode="HTML", reply_markup=kb)
+        else:
+            await msg.edit_text(text, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+@dp.callback_query(F.data == "home")
+async def home(cb: CallbackQuery, bot: Bot):
+    await cb.answer()
+    await panel(cb, HOME, start_inline((await bot.me()).username, cb.from_user.id), None)
+
+
+@dp.callback_query(F.data == "journal")
+async def journal(cb: CallbackQuery):
+    await cb.answer()
+    await panel(cb, "📊 <b>Журнал и настройки</b>", menu_inline(cb.from_user.id), None)
+
+
+@dp.callback_query(F.data == "promo_help")
+async def promo_help(cb: CallbackQuery):
+    await cb.answer()
+    await panel(cb, "🎟 <b>Активация промокода</b>\n\nОтправьте <code>/promo КОД</code>, заменив КОД своим промокодом. Дни добавятся к остатку подписки.", back="sub_menu")
+
+
 async def send_welcome(bot, chat_id, username):
-    caption = (
-        USP
-        + "\n\n📖 Подключите бота в «Автоматизации чатов».\n💎 Для одноразового медиа ответьте на него до открытия. Нужна подписка.\n\nСохраняйте с согласия собеседника. Доступность файлов зависит от Telegram."
-    )
+    caption = HOME
     kb = start_inline(username, chat_id)
     path = ROOT / WELCOME_VIDEO_PATH
     sources = [WELCOME_VIDEO_URL] if WELCOME_VIDEO_URL else []
@@ -1050,7 +1103,7 @@ def reward_inviter(uid, plan, charge_id):
     extend_inviter(inviter, days)
 
 
-async def show_invites(bot, uid):
+async def show_invites(bot, uid, cb=None):
     username = (await bot.me()).username
     payload = invite_payload(uid)
     count, connected, days = db.execute(
@@ -1069,6 +1122,8 @@ async def show_invites(bot, uid):
         "За пробный тариф и повторные покупки дни не начисляются.\n\n"
         f"Новых пользователей — {count}\nБонусов за подключение — {connected}\nНачислено дней — {days}"
     )
+    if cb:
+        return await panel(cb, f"🎁 Пригласить друзей\n\n{terms}\n\nhttps://t.me/{username}?start={payload}", InlineKeyboardMarkup(inline_keyboard=[[share_button(username, payload)]]))
     await bot.send_message(
         uid, f"🎁 Пригласить друзей\n\n{terms}\n\nhttps://t.me/{username}?start={payload}",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[share_button(username, payload)]]),
@@ -1085,7 +1140,7 @@ async def cmd_invite(msg: Message, bot: Bot):
 async def cb_invite(cb: CallbackQuery, bot: Bot):
     await cb.answer()
     if cb.message and cb.message.chat.type == "private":
-        await show_invites(bot, cb.from_user.id)
+        await show_invites(bot, cb.from_user.id, cb)
 
 
 def acquisition_report():
@@ -1110,11 +1165,11 @@ async def cmd_traffic(msg: Message, bot: Bot):
     if len(lines) == 2:
         lines.append("Новых запусков пока нет.")
     name = (await bot.me()).username
-    lines.append("\\nСсылки для размещений")
+    lines.append("\nСсылки для размещений")
     for code, label in SOURCES.items():
         if code != "direct":
             lines.append(f"{label} → https://t.me/{name}?start={code}")
-    await msg.answer("\\n".join(lines), disable_web_page_preview=True)
+    await msg.answer("\n".join(lines), disable_web_page_preview=True)
 
 
 @dp.message(Command("start"))
@@ -1125,36 +1180,39 @@ async def cmd_start(msg: Message, bot: Bot):
     except sqlite3.Error as exc:
         print("Attribution unavailable", type(exc).__name__)
     await send_welcome(bot, msg.chat.id, (await bot.me()).username)
-    await msg.answer("Управление журналом — /menu", reply_markup=bottom_menu())
+
 
 
 @dp.callback_query(F.data == "welcome")
 async def replay(cb: CallbackQuery, bot: Bot):
     await cb.answer()
-    await send_welcome(bot, cb.message.chat.id, (await bot.me()).username)
+    await panel(cb, USP + "\n\nПодключите нужные чаты через «Автоматизацию чатов». Изменения и удаления появятся здесь отдельными уведомлениями.\n\n💎 Для одноразового медиа ответьте на него до открытия. Нужна подписка и согласие собеседника. Защищённые файлы пропускаются.", InlineKeyboardMarkup(inline_keyboard=[nav("📖 Инструкция", "full_help")]))
 
 
 @dp.callback_query(F.data == "copy_username")
 async def cb_copy_username(cb: CallbackQuery, bot: Bot):
     me = await bot.get_me()
-    await cb.message.answer(f"<code>@{me.username}</code>", parse_mode="HTML")
-    await cb.answer("Нажми на юзернейм выше, чтобы скопировать")
+    await cb.answer(f"@{me.username}", show_alert=True)
 
 
 @dp.message(Command("help"))
 async def cmd_help(msg: Message, bot: Bot):
     username = (await bot.me()).username
-    caption = (
+    await send_card(bot, msg.chat.id, username, instructions(username), help_inline())
+
+
+def instructions(username):
+    return (
         USP
         + f"\n\n1. Профиль → Изменить → Автоматизация чатов.\n2. Добавьте <code>@{username}</code> и выберите чаты.\n3. Проверьте подключение в /menu → Статус.\n\n💎 Ответьте на одноразовое медиа до открытия. Сохранение зависит от доступа Telegram к файлу. Защищённые вложения пропускаются."
     )
-    await send_card(bot, msg.chat.id, username, caption, help_inline())
+
 
 
 @dp.callback_query(F.data == "full_help")
 async def cb_full_help(cb: CallbackQuery, bot: Bot):
     await cb.answer()
-    await cmd_help(cb.message, bot)
+    await panel(cb, instructions((await bot.me()).username), help_inline())
 
 
 @dp.message(Command("paysupport"))
@@ -1195,8 +1253,8 @@ async def cb_status(cb: CallbackQuery):
     ).fetchall()
     conn_lines = (
         "\n".join(
-            f"• <code>{c['conn_id']}</code> — {'вкл' if c['enabled'] else 'выкл'}"
-            for c in conns
+            f"• <code>{esc(c['conn_id'][:45])}</code> — {'вкл' if c['enabled'] else 'выкл'}"
+            for c in conns[:6]
         )
         or "(нет подключений)"
     )
@@ -1213,7 +1271,7 @@ async def cb_status(cb: CallbackQuery):
         f"Подписка: <b>{sub}</b>\n"
         f"Подключения:\n{conn_lines}"
     )
-    await cb.message.answer(text, parse_mode="HTML")
+    await panel(cb, text, back="journal")
     await cb.answer()
 
 
@@ -1231,15 +1289,15 @@ async def cb_last(cb: CallbackQuery):
         lines = []
         for r in rows:
             flag = "🗑" if r["deleted"] else ("🖼" if r["media_type"] else "💬")
-            preview = (r["text"] or f"[{r['media_type'] or 'текст'}]")[:40].replace(
+            preview = (r["text"] or f"[{r['media_type'] or 'текст'}]")[:20].replace(
                 "\n", " "
             )
             lines.append(
-                f"{flag} {esc(r['username'] or str(r['chat_id']))} "
+                f"{flag} {esc((r['username'] or str(r['chat_id']))[:18])} "
                 f"#{r['message_id']}: {esc(preview)}"
             )
         out = "<b>🕘 Последние 10 событий</b>\n" + "\n".join(lines)
-    await cb.message.answer(out, parse_mode="HTML")
+    await panel(cb, out, back="journal")
     await cb.answer()
 
 
@@ -1262,7 +1320,7 @@ async def cb_toggle_log_own(cb: CallbackQuery):
 @dp.callback_query(F.data == "menu_clear")
 async def ask_clear(cb: CallbackQuery):
     await cb.answer()
-    await cb.message.answer(
+    await panel(cb,
         "Удалить весь журнал и сохранённые файлы? Подписка останется.",
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[
@@ -1270,10 +1328,11 @@ async def ask_clear(cb: CallbackQuery):
                     InlineKeyboardButton(
                         text="Удалить журнал", callback_data="confirm_clear"
                     ),
-                    InlineKeyboardButton(text="Отмена", callback_data="skip_msg"),
+                    InlineKeyboardButton(text="Отмена", callback_data="journal"),
                 ]
             ]
         ),
+        back=None,
     )
 
 
@@ -1298,14 +1357,14 @@ async def cb_clear(cb: CallbackQuery):
                 print("media cleanup error:", exc)
     db.execute("DELETE FROM messages WHERE owner_id=?", (uid,))
     db.commit()
-    await cb.message.edit_text("🧹 Журнал очищен.")
+    await panel(cb, "🧹 Журнал очищен.", back="journal")
     await cb.answer()
 
 
 # ---------- подписка: меню и оплата ----------
 
 
-async def show_sub_menu(bot: Bot, chat_id: int, uid: int):
+async def show_sub_menu(bot: Bot, chat_id: int, uid: int, cb=None):
     lines = [USP, ""]
     kb = []
     if uid == ADMIN_ID:
@@ -1331,8 +1390,11 @@ async def show_sub_menu(bot: Bot, chat_id: int, uid: int):
                     )
                 ]
             )
+    kb.append(nav("🎟 Промокод", "promo_help"))
     kb.extend(app_rows())
     kb.append([support_button()])
+    if cb:
+        return await panel(cb, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb))
     await bot.send_message(
         chat_id,
         "\n".join(lines),
@@ -1350,7 +1412,7 @@ async def cmd_subscribe(msg: Message, bot: Bot):
 
 @dp.callback_query(F.data == "sub_menu")
 async def cb_sub_menu(cb: CallbackQuery, bot: Bot):
-    await show_sub_menu(bot, cb.message.chat.id, cb.from_user.id)
+    await show_sub_menu(bot, cb.message.chat.id, cb.from_user.id, cb)
     await cb.answer()
 
 
@@ -1499,8 +1561,73 @@ async def on_payment(msg: Message, bot: Bot):
 # ---------- админ: статистика и ручное управление ----------
 
 
+def promo_action(uid, args):
+    admin = bool(ADMIN_ID and uid == ADMIN_ID)
+    if admin and not args:
+        rows = db.execute("""SELECT p.code,p.days,p.cap,p.enabled,count(u.uid)
+            FROM promo_codes p LEFT JOIN promo_uses u ON p.code=u.code
+            GROUP BY p.code ORDER BY p.rowid DESC LIMIT 25""")
+        return "\n".join(["Создать: /promo START3 3 50 (код, дни, лимит)",
+                          "Отключить: /promo START3 off", "Последние 25 кодов:"] +
+                         [f"{c} · {d} дн. · {n}/{cap}" + ("" if on else " · отключён")
+                          for c,d,cap,on,n in rows])
+    if not args or not re.fullmatch(r"[a-zA-Z0-9_-]{3,32}", args[0]):
+        return "Введите /promo КОД (3–32 символа: латиница, цифры, _ или -)."
+    code = args[0].upper()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if admin:
+            if len(args)==2 and args[1].lower()=="off":
+                changed = db.execute("UPDATE promo_codes SET enabled=0 WHERE code=?", (code,))
+                return "Код отключён." if changed.rowcount else "Код не найден."
+            if len(args)!=3 or not all(re.fullmatch("[1-9][0-9]{0,5}", s) for s in args[1:]) or int(args[1])>365:
+                return "Пример: /promo START3 3 50. Дни 1–365, лимит 1–999999."
+            created = db.execute("INSERT OR IGNORE INTO promo_codes VALUES(?,?,?,1)",
+                                 (code,int(args[1]),int(args[2])))
+            return f"Создан /promo {code} · {args[1]} дн. · лимит {args[2]}" if created.rowcount else "Код уже существует."
+        if len(args)!=1:
+            return "Используйте /promo КОД"
+        row = db.execute("SELECT days,cap FROM promo_codes WHERE code=? AND enabled=1",(code,)).fetchone()
+        if not row:
+            return "Промокод не найден или отключён."
+        if db.execute("SELECT 1 FROM promo_uses WHERE code=? AND uid=?", (code,uid)).fetchone():
+            return "Вы уже использовали этот код."
+        if db.execute("SELECT count(*) FROM promo_uses WHERE code=?", (code,)).fetchone()[0]>=row[1]:
+            return "Лимит активаций исчерпан."
+        db.execute("INSERT INTO promo_uses VALUES(?,?,?)",(code,uid,int(time.time())))
+        extend_inviter(uid,row[0])
+        return f"✅ +{row[0]} дн. Подписка до {datetime.fromisoformat(get_sub(uid)['expires_at']):%d.%m.%Y %H:%M}."
+
+
+@dp.message(Command("promo"))
+async def cmd_promo(msg: Message):
+    if msg.chat.type == "private" and msg.from_user:
+        await msg.answer(promo_action(msg.from_user.id, msg.text.split()[1:]), parse_mode=None)
+
+
+def stats_summary():
+    since = int(time.time()) - 86400
+    starts, recent, connected = db.execute(
+        "SELECT count(*),coalesce(sum(started>=?),0),count(connected) FROM acquisition", (since,)
+    ).fetchone()
+    sales, buyers, stars, today = db.execute(
+        "SELECT count(*),count(DISTINCT owner_id),coalesce(sum(stars),0),coalesce(sum(paid_at>=?),0) FROM charges",
+        (since,)).fetchone()
+    subs = db.execute("SELECT count(*) FROM subscriptions WHERE owner_id<>? AND expires_at>?",
+                      (ADMIN_ID,datetime.now().isoformat())).fetchone()[0]
+    uses = db.execute("SELECT count(*) FROM promo_uses").fetchone()[0]
+    return [f"Первые запуски с начала учёта: {starts} (24 ч: {recent})",
+            f"Из них подключились: {connected}",
+            f"Активные подписки с бонусами и пробными: {subs}",
+            f"Покупки: {sales} (24 ч: {today}) · покупателей: {buyers}",
+            f"Получено до вычетов: {stars} ⭐",
+            f"Активации промокодов: {uses} · /promo"]
+
+
 @dp.message(Command("stats"))
 async def cmd_stats(msg: Message):
+    if msg.chat.type != "private":
+        return
     if not ADMIN_ID or msg.from_user.id != ADMIN_ID:
         return
     conns = db.execute(
@@ -1510,6 +1637,7 @@ async def cmd_stats(msg: Message):
     active = sum(1 for c in conns if c["enabled"])
     lines = [
         "<b>📈 Статистика бота</b>",
+        *stats_summary(),
         f"Всего подключений: <b>{len(conns)}</b>",
         f"Активных: <b>{active}</b>",
         "",
@@ -1857,6 +1985,7 @@ async def set_commands(bot: Bot):
     )
 
     public_cmds = [
+        BotCommand(command="promo", description="Промокоды"),
         BotCommand(command="start", description="Запуск и инструкция"),
         BotCommand(command="menu", description="Главное меню"),
         BotCommand(command="invite", description="Пригласить друзей"),
@@ -1908,3 +2037,5 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+
