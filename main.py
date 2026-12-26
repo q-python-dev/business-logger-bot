@@ -774,6 +774,7 @@ def start_inline(bot_username: str, owner_id=None):
         )
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            nav("📊 Журнал и настройки", "journal"),
             [copy_btn],
             [InlineKeyboardButton(text="🎬 Как это работает", callback_data="welcome")],
             [InlineKeyboardButton(text="💎 Подписка", callback_data="sub_menu")],
@@ -809,6 +810,7 @@ def menu_inline(owner_id: int):
             [InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help")],
             [InlineKeyboardButton(text="🧹 Очистить базу", callback_data="menu_clear")],
             [support_button()],
+            nav("‹ Главное меню", "home"),
         ]
     )
 
@@ -958,11 +960,58 @@ async def send_card(bot, chat_id, username, caption, kb):
     return await bot.send_message(chat_id, caption, parse_mode="HTML", reply_markup=kb)
 
 
+HOME = (
+    "<b>Ultra Modex · Главное меню</b>\n\n"
+    "Получайте уведомления об изменениях и удалениях в подключённых чатах.\n\n"
+    "Начните с кнопки «Инструкция». Если бот уже подключён, откройте журнал."
+)
+
+
+def nav(label, action):
+    return [InlineKeyboardButton(text=label, callback_data=action)]
+
+
+async def panel(cb, text, reply_markup=None, back="home"):
+    from aiogram.exceptions import TelegramBadRequest
+    msg = cb.message
+    rows = list(reply_markup.inline_keyboard) if reply_markup else []
+    if back:
+        if back == "home" and msg.reply_markup and any(
+            b.callback_data == "menu_status" for row in msg.reply_markup.inline_keyboard for b in row
+        ):
+            back = "journal"
+        rows.append(nav("‹ Назад", back))
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    try:
+        if msg.animation or msg.photo or msg.video or msg.document:
+            await msg.edit_caption(caption=text, parse_mode="HTML", reply_markup=kb)
+        else:
+            await msg.edit_text(text, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+@dp.callback_query(F.data == "home")
+async def home(cb: CallbackQuery, bot: Bot):
+    await cb.answer()
+    await panel(cb, HOME, start_inline((await bot.me()).username, cb.from_user.id), None)
+
+
+@dp.callback_query(F.data == "journal")
+async def journal(cb: CallbackQuery):
+    await cb.answer()
+    await panel(cb, "📊 <b>Журнал и настройки</b>", menu_inline(cb.from_user.id), None)
+
+
+@dp.callback_query(F.data == "promo_help")
+async def promo_help(cb: CallbackQuery):
+    await cb.answer()
+    await panel(cb, "🎟 <b>Активация промокода</b>\n\nОтправьте <code>/promo КОД</code>, заменив КОД своим промокодом. Дни добавятся к остатку подписки.", back="sub_menu")
+
+
 async def send_welcome(bot, chat_id, username):
-    caption = (
-        USP
-        + "\n\n📖 Подключите бота в «Автоматизации чатов».\n💎 Для одноразового медиа ответьте на него до открытия. Нужна подписка.\n\nСохраняйте с согласия собеседника. Доступность файлов зависит от Telegram."
-    )
+    caption = HOME
     kb = start_inline(username, chat_id)
     path = ROOT / WELCOME_VIDEO_PATH
     sources = [WELCOME_VIDEO_URL] if WELCOME_VIDEO_URL else []
@@ -1054,7 +1103,7 @@ def reward_inviter(uid, plan, charge_id):
     extend_inviter(inviter, days)
 
 
-async def show_invites(bot, uid):
+async def show_invites(bot, uid, cb=None):
     username = (await bot.me()).username
     payload = invite_payload(uid)
     count, connected, days = db.execute(
@@ -1073,6 +1122,8 @@ async def show_invites(bot, uid):
         "За пробный тариф и повторные покупки дни не начисляются.\n\n"
         f"Новых пользователей — {count}\nБонусов за подключение — {connected}\nНачислено дней — {days}"
     )
+    if cb:
+        return await panel(cb, f"🎁 Пригласить друзей\n\n{terms}\n\nhttps://t.me/{username}?start={payload}", InlineKeyboardMarkup(inline_keyboard=[[share_button(username, payload)]]))
     await bot.send_message(
         uid, f"🎁 Пригласить друзей\n\n{terms}\n\nhttps://t.me/{username}?start={payload}",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[share_button(username, payload)]]),
@@ -1089,7 +1140,7 @@ async def cmd_invite(msg: Message, bot: Bot):
 async def cb_invite(cb: CallbackQuery, bot: Bot):
     await cb.answer()
     if cb.message and cb.message.chat.type == "private":
-        await show_invites(bot, cb.from_user.id)
+        await show_invites(bot, cb.from_user.id, cb)
 
 
 def acquisition_report():
@@ -1114,11 +1165,11 @@ async def cmd_traffic(msg: Message, bot: Bot):
     if len(lines) == 2:
         lines.append("Новых запусков пока нет.")
     name = (await bot.me()).username
-    lines.append("\\nСсылки для размещений")
+    lines.append("\nСсылки для размещений")
     for code, label in SOURCES.items():
         if code != "direct":
             lines.append(f"{label} → https://t.me/{name}?start={code}")
-    await msg.answer("\\n".join(lines), disable_web_page_preview=True)
+    await msg.answer("\n".join(lines), disable_web_page_preview=True)
 
 
 @dp.message(Command("start"))
@@ -1129,36 +1180,39 @@ async def cmd_start(msg: Message, bot: Bot):
     except sqlite3.Error as exc:
         print("Attribution unavailable", type(exc).__name__)
     await send_welcome(bot, msg.chat.id, (await bot.me()).username)
-    await msg.answer("Управление журналом — /menu", reply_markup=bottom_menu())
+
 
 
 @dp.callback_query(F.data == "welcome")
 async def replay(cb: CallbackQuery, bot: Bot):
     await cb.answer()
-    await send_welcome(bot, cb.message.chat.id, (await bot.me()).username)
+    await panel(cb, USP + "\n\nПодключите нужные чаты через «Автоматизацию чатов». Изменения и удаления появятся здесь отдельными уведомлениями.\n\n💎 Для одноразового медиа ответьте на него до открытия. Нужна подписка и согласие собеседника. Защищённые файлы пропускаются.", InlineKeyboardMarkup(inline_keyboard=[nav("📖 Инструкция", "full_help")]))
 
 
 @dp.callback_query(F.data == "copy_username")
 async def cb_copy_username(cb: CallbackQuery, bot: Bot):
     me = await bot.get_me()
-    await cb.message.answer(f"<code>@{me.username}</code>", parse_mode="HTML")
-    await cb.answer("Нажми на юзернейм выше, чтобы скопировать")
+    await cb.answer(f"@{me.username}", show_alert=True)
 
 
 @dp.message(Command("help"))
 async def cmd_help(msg: Message, bot: Bot):
     username = (await bot.me()).username
-    caption = (
+    await send_card(bot, msg.chat.id, username, instructions(username), help_inline())
+
+
+def instructions(username):
+    return (
         USP
         + f"\n\n1. Профиль → Изменить → Автоматизация чатов.\n2. Добавьте <code>@{username}</code> и выберите чаты.\n3. Проверьте подключение в /menu → Статус.\n\n💎 Ответьте на одноразовое медиа до открытия. Сохранение зависит от доступа Telegram к файлу. Защищённые вложения пропускаются."
     )
-    await send_card(bot, msg.chat.id, username, caption, help_inline())
+
 
 
 @dp.callback_query(F.data == "full_help")
 async def cb_full_help(cb: CallbackQuery, bot: Bot):
     await cb.answer()
-    await cmd_help(cb.message, bot)
+    await panel(cb, instructions((await bot.me()).username), help_inline())
 
 
 @dp.message(Command("paysupport"))
@@ -1199,8 +1253,8 @@ async def cb_status(cb: CallbackQuery):
     ).fetchall()
     conn_lines = (
         "\n".join(
-            f"• <code>{c['conn_id']}</code> — {'вкл' if c['enabled'] else 'выкл'}"
-            for c in conns
+            f"• <code>{esc(c['conn_id'][:45])}</code> — {'вкл' if c['enabled'] else 'выкл'}"
+            for c in conns[:6]
         )
         or "(нет подключений)"
     )
@@ -1217,7 +1271,7 @@ async def cb_status(cb: CallbackQuery):
         f"Подписка: <b>{sub}</b>\n"
         f"Подключения:\n{conn_lines}"
     )
-    await cb.message.answer(text, parse_mode="HTML")
+    await panel(cb, text, back="journal")
     await cb.answer()
 
 
@@ -1235,15 +1289,15 @@ async def cb_last(cb: CallbackQuery):
         lines = []
         for r in rows:
             flag = "🗑" if r["deleted"] else ("🖼" if r["media_type"] else "💬")
-            preview = (r["text"] or f"[{r['media_type'] or 'текст'}]")[:40].replace(
+            preview = (r["text"] or f"[{r['media_type'] or 'текст'}]")[:20].replace(
                 "\n", " "
             )
             lines.append(
-                f"{flag} {esc(r['username'] or str(r['chat_id']))} "
+                f"{flag} {esc((r['username'] or str(r['chat_id']))[:18])} "
                 f"#{r['message_id']}: {esc(preview)}"
             )
         out = "<b>🕘 Последние 10 событий</b>\n" + "\n".join(lines)
-    await cb.message.answer(out, parse_mode="HTML")
+    await panel(cb, out, back="journal")
     await cb.answer()
 
 
@@ -1266,7 +1320,7 @@ async def cb_toggle_log_own(cb: CallbackQuery):
 @dp.callback_query(F.data == "menu_clear")
 async def ask_clear(cb: CallbackQuery):
     await cb.answer()
-    await cb.message.answer(
+    await panel(cb,
         "Удалить весь журнал и сохранённые файлы? Подписка останется.",
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[
@@ -1274,10 +1328,11 @@ async def ask_clear(cb: CallbackQuery):
                     InlineKeyboardButton(
                         text="Удалить журнал", callback_data="confirm_clear"
                     ),
-                    InlineKeyboardButton(text="Отмена", callback_data="skip_msg"),
+                    InlineKeyboardButton(text="Отмена", callback_data="journal"),
                 ]
             ]
         ),
+        back=None,
     )
 
 
@@ -1302,14 +1357,14 @@ async def cb_clear(cb: CallbackQuery):
                 print("media cleanup error:", exc)
     db.execute("DELETE FROM messages WHERE owner_id=?", (uid,))
     db.commit()
-    await cb.message.edit_text("🧹 Журнал очищен.")
+    await panel(cb, "🧹 Журнал очищен.", back="journal")
     await cb.answer()
 
 
 # ---------- подписка: меню и оплата ----------
 
 
-async def show_sub_menu(bot: Bot, chat_id: int, uid: int):
+async def show_sub_menu(bot: Bot, chat_id: int, uid: int, cb=None):
     lines = [USP, ""]
     kb = []
     if uid == ADMIN_ID:
@@ -1335,8 +1390,11 @@ async def show_sub_menu(bot: Bot, chat_id: int, uid: int):
                     )
                 ]
             )
+    kb.append(nav("🎟 Промокод", "promo_help"))
     kb.extend(app_rows())
     kb.append([support_button()])
+    if cb:
+        return await panel(cb, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb))
     await bot.send_message(
         chat_id,
         "\n".join(lines),
@@ -1354,7 +1412,7 @@ async def cmd_subscribe(msg: Message, bot: Bot):
 
 @dp.callback_query(F.data == "sub_menu")
 async def cb_sub_menu(cb: CallbackQuery, bot: Bot):
-    await show_sub_menu(bot, cb.message.chat.id, cb.from_user.id)
+    await show_sub_menu(bot, cb.message.chat.id, cb.from_user.id, cb)
     await cb.answer()
 
 
@@ -1979,4 +2037,5 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
