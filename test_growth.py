@@ -227,6 +227,31 @@ class Growth(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(token, body)
             self.assertEqual((await client.get("/api/me")).status, 401)
 
+            for endpoint, body in (("keep", {"days": True}), ("reminders", {"value": 1}),
+                                   ("promo", {"code": 123})):
+                response = await client.post("/api/"+endpoint, headers=headers(801), json=body)
+                self.assertEqual(response.status, 400)
+            self.assertEqual((await client.get("/api/insights")).status, 401)
+            self.assertEqual((await client.post("/api/promo", headers=headers(77), json={"code":"ABC"})).status,400)
+            await client.post("/api/keep", headers=headers(801), json={"days":30})
+            await client.post("/api/reminders", headers=headers(801), json={"value":True})
+            self.assertEqual(m.preferences(801), dict(keep_days=30, reminders=True))
+            self.assertEqual(m.preferences(802), dict(keep_days=0, reminders=False))
+            m.promo_action(77, ["ABC","2","4"])
+            for expected in ("+2","уже"):
+                result = await client.post("/api/promo", headers=headers(801), json={"code":"abc"})
+                self.assertIn(expected, (await result.json())["message"])
+            for uid in (801,802):
+                m.save_msg(uid, 1, 1, uid, None, m.datetime.utcnow().isoformat(), "test", None, None)
+            with tempfile.TemporaryDirectory() as folder, patch.object(m,"DB_PATH",folder+"/test.db"):
+                conn = m.sqlite3.connect(m.DB_PATH)
+                m.db.backup(conn)
+                conn.close()
+                data = await (await client.get("/api/insights", headers=headers(801))).json()
+                self.assertEqual(len(data["series"]),30)
+                self.assertEqual(sum(row["count"] for row in data["series"]),1)
+                self.assertEqual([x["days"] for x in data["history"] if x["reason"]=="Промокод"],[2])
+
     async def test_partner(self):
         admin = SimpleNamespace(from_user=SimpleNamespace(id=77), chat=SimpleNamespace(type="private"),
                                 text="/partner add 901", answer=AsyncMock())
@@ -267,3 +292,46 @@ class Growth(unittest.IsolatedAsyncioTestCase):
             app = await client.get("/app")
             self.assertIn("connect-src 'self'", app.headers["Content-Security-Policy"])
             self.assertNotIn("media-src", app.headers["Content-Security-Policy"])
+
+    async def test_setup_notifications(self):
+        uid = 865
+        bot = AsyncMock()
+        now = int(m.time.time())
+        m.track_first_start(uid, "/start")
+        self.assertIn("1 из 3", m.welcome_caption(uid))
+        await m.notify_owner(bot, uid, now+87000)
+        bot.send_message.assert_not_awaited()
+        m.set_reminders(uid, True)
+        for _ in range(2):
+            await m.notify_owner(bot, uid, now+87000)
+        bot.send_message.assert_awaited_once()
+        m.upsert_conn("demo", uid, uid, True)
+        self.assertIn("Подключено", m.welcome_caption(uid))
+        with m.db:
+            m.db.execute("INSERT INTO subscriptions(owner_id,expires_at) VALUES (?,?)",
+                         (uid, m.datetime.fromtimestamp(now+610000).isoformat()))
+        for _ in range(2):
+            await m.notify_owner(bot, uid, now+605000)
+        self.assertEqual(bot.send_message.await_count, 2)
+        text = bot.send_message.await_args.args[1]
+        self.assertIn("За 7 дней", text)
+        self.assertIn("Подписка", text)
+        m.set_reminders(uid, False)
+        await m.notify_owner(bot, uid, now+1300000)
+        self.assertEqual(bot.send_message.await_count, 2)
+
+    def test_retention(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(m, "MEDIA_DIR", folder):
+            for uid in (801,802):
+                file = m.Path(folder) / f"{uid}_12_1_photo.jpg"
+                file.touch()
+                m.save_msg(uid,12,1,1,None,"2020-01-01",None,"photo",str(file))
+            m.save_msg(801,12,2,1,None,m.datetime.now().isoformat(),"new",None,None)
+            self.assertEqual(m.purge_batch(801,7), 0)
+            with m.db:
+                m.db.execute("INSERT INTO journal_preferences(owner_id,keep_days) VALUES(801,7)")
+            self.assertEqual(m.purge_batch(801,7), 1)
+            self.assertFalse((m.Path(folder)/"801_12_1_photo.jpg").exists())
+            self.assertTrue(file.exists())
+            self.assertIsNotNone(m.get_msg(802,12,1))
+            self.assertIsNotNone(m.get_msg(801,12,2))

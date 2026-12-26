@@ -160,6 +160,10 @@ def migrate_db():
             code TEXT PRIMARY KEY, days INTEGER NOT NULL, cap INTEGER NOT NULL, enabled INTEGER NOT NULL)""")
         db.execute("""CREATE TABLE IF NOT EXISTS promo_uses(
             code TEXT NOT NULL, uid INTEGER NOT NULL, used_at INTEGER NOT NULL, PRIMARY KEY(code,uid))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS journal_preferences(
+            owner_id INTEGER PRIMARY KEY, keep_days INTEGER DEFAULT 0 NOT NULL,
+            reminders INTEGER DEFAULT 0 NOT NULL, next_week INTEGER DEFAULT 0 NOT NULL,
+            setup_sent INTEGER DEFAULT 0 NOT NULL, warned_expiry TEXT DEFAULT '' NOT NULL)""")
         schema = """CREATE TABLE messages(
           owner_id INTEGER NOT NULL,chat_id INTEGER NOT NULL,message_id INTEGER NOT NULL,
           user_id INTEGER,username TEXT,date TEXT,text TEXT,media_type TEXT,file_path TEXT,
@@ -778,6 +782,7 @@ def start_inline(bot_username: str, owner_id=None):
         )
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            nav("⚡ Подключить бота" if not connected(owner_id) else "✅ Проверить подключение", "setup"),
             [copy_btn],
             [
                 InlineKeyboardButton(text="🎬 Как это работает", callback_data="welcome"),
@@ -821,6 +826,7 @@ def menu_inline(owner_id: int):
                 InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help"),
                 support_button(),
             ],
+            nav("🔔 Напоминания", "reminders"),
             [InlineKeyboardButton(text="🧹 Очистить базу", callback_data="menu_clear")],
             nav("‹ Главное меню", "home"),
         ]
@@ -835,16 +841,12 @@ def help_inline():
     )
 
 
-def sub_lock_inline():
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="💎 Оформить подписку", callback_data="sub_menu"
-                )
-            ],
-        ]
-    )
+def sub_lock_inline(uid=None):
+    rows = []
+    if uid and can_buy(uid, "trial"):
+        rows.append(nav(f"✨ Попробовать · {TRIAL_DAYS} дней за {PRICE_TRIAL_STARS} ⭐", "buy_trial"))
+    rows.append(nav("💎 Все тарифы", "sub_menu"))
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 dp = Dispatcher()
@@ -1004,10 +1006,45 @@ async def panel(cb, text, reply_markup=None, back="home"):
             raise
 
 
+def connected(uid):
+    return bool(db.execute("SELECT 1 FROM connections WHERE owner_id=? AND enabled=1 LIMIT 1",
+                           (uid,)).fetchone())
+
+
+def welcome_caption(uid):
+    if connected(uid):
+        return "<b>Ultra Modex</b> · 🟢 Подключено\n\nОткройте журнал, чтобы проверить последние события и настройки."
+    return HOME.replace("Для подключения откройте <b>«Инструкцию»</b>.",
+                        "Шаг 1 из 3 · Бот запущен. Нажмите <b>«Подключить бота»</b>.")
+
+
+@dp.callback_query(F.data.in_({"setup", "setup_check"}))
+async def setup_panel(cb: CallbackQuery, bot: Bot):
+    uid = cb.from_user.id
+    active = connected(uid)
+    await cb.answer("Подключение активно" if active else
+                    "Подключение ещё не получено" if cb.data == "setup_check" else None)
+    if active:
+        return await panel(cb, "<b>✅ 3 из 3 · Подключение активно</b>\n\n"
+                           "Проверьте журнал на тестовом сообщении в выбранном чате.",
+                           InlineKeyboardMarkup(inline_keyboard=[nav("📊 Открыть журнал", "journal")]))
+    name = (await bot.me()).username
+    rows = start_inline(name, uid).inline_keyboard
+    copy_row = next(row for row in rows if row[0].text.startswith("Скопировать"))
+    await panel(cb, f"<b>Шаг 2 из 3 · Подключите чаты</b>\n\n"
+                f"✅ Бот запущен\n"
+                f"1. Скопируйте <code>@{name}</code>.\n"
+                "2. В настройках Telegram откройте «Автоматизация чатов» и добавьте бота.\n"
+                "3. Выберите чаты с согласия собеседников и сохраните настройки.\n\n"
+                "Вернитесь сюда и нажмите «Проверить подключение».",
+                InlineKeyboardMarkup(inline_keyboard=[copy_row, nav("🔄 Проверить подключение", "setup_check"),
+                    nav("📖 Инструкция", "full_help"), nav("🔔 Напоминания", "reminders"), [support_button()]]))
+
+
 @dp.callback_query(F.data == "home")
 async def home(cb: CallbackQuery, bot: Bot):
     await cb.answer()
-    await panel(cb, HOME, start_inline((await bot.me()).username, cb.from_user.id), None)
+    await panel(cb, welcome_caption(cb.from_user.id), start_inline((await bot.me()).username, cb.from_user.id), None)
 
 
 @dp.callback_query(F.data == "journal")
@@ -1023,7 +1060,7 @@ async def promo_help(cb: CallbackQuery):
 
 
 async def send_welcome(bot, chat_id, username):
-    caption = HOME
+    caption = welcome_caption(chat_id)
     kb = start_inline(username, chat_id)
     path = ROOT / WELCOME_VIDEO_PATH
     sources = [WELCOME_VIDEO_URL] if WELCOME_VIDEO_URL else []
@@ -1826,7 +1863,7 @@ async def on_connection(conn: BusinessConnection, bot: Bot):
         if conn.is_enabled:
             await bot.send_message(
                 user_chat_id,
-                "✅ <b>Подключение активно</b>",
+                "✅ <b>3 из 3 · Подключение активно</b>\nЖурнал готов. Проверить его можно через /menu.",
                 parse_mode="HTML",
                 reply_markup=bottom_menu(),
             )
@@ -1882,7 +1919,7 @@ async def on_business_message(msg: Message, bot: Bot):
                         f"<b>{media_type_ru(mtype_r)}</b>.\n\n"
                         f"Просмотр и сохранение доступны только с подпиской.",
                         parse_mode="HTML",
-                        reply_markup=sub_lock_inline(),
+                        reply_markup=sub_lock_inline(owner_id),
                     )
                 else:
                     key = (owner_id, msg.chat.id, r.message_id)
@@ -2100,6 +2137,105 @@ async def set_commands(bot: Bot):
             print("set admin commands error:", e)
 
 
+def preferences(uid):
+    row = db.execute("SELECT keep_days, reminders FROM journal_preferences WHERE owner_id=?", (uid,)).fetchone()
+    return dict(keep_days=row[0] if row else 0, reminders=bool(row and row[1]))
+
+
+def set_reminders(uid, enabled):
+    with db:
+        db.execute("""INSERT INTO journal_preferences(owner_id,reminders,next_week) VALUES(?,?,?)
+            ON CONFLICT(owner_id) DO UPDATE SET reminders=excluded.reminders,next_week=excluded.next_week""",
+            (uid, int(enabled), int(time.time()) + 604800))
+
+
+@dp.callback_query(F.data.in_({"reminders", "notify_on", "notify_off"}))
+async def reminder_menu(cb: CallbackQuery):
+    uid = cb.from_user.id
+    if cb.data != "reminders":
+        set_reminders(uid, cb.data == "notify_on")
+    on = preferences(uid)["reminders"]
+    await cb.answer()
+    await panel(cb, "<b>Напоминания " + ("включены" if on else "выключены") +
+                "</b>\n\nОдин раз через сутки после запуска, если вы не подключились, "
+                "за сутки до конца подписки и раз в неделю со статистикой журнала.",
+                InlineKeyboardMarkup(inline_keyboard=[nav("Выключить" if on else "Включить",
+                                                         "notify_off" if on else "notify_on")]))
+
+
+def purge_batch(uid, days):
+    if days not in (7, 30, 90) or preferences(uid)["keep_days"] != days:
+        return 0
+    rows = db.execute("""SELECT chat_id,message_id,file_path FROM messages
+        WHERE owner_id=? AND julianday(date)<julianday('now')-? LIMIT 100""", (uid, days)).fetchall()
+    root = Path(MEDIA_DIR).resolve()
+    removed = []
+    for chat, mid, file in rows:
+        if file and file != PROTECTED_SENTINEL:
+            path = Path(file)
+            try:
+                if path.parent.resolve() == root and path.name.startswith(f"{uid}_{chat}_{mid}_"):
+                    path.unlink(missing_ok=True)
+            except OSError:
+                continue
+        removed.append((uid, chat, mid))
+    with db:
+        db.executemany("DELETE FROM messages WHERE owner_id=? AND chat_id=? AND message_id=?", removed)
+    return len(removed)
+
+
+async def notify_owner(bot, uid, now):
+    row = db.execute("""SELECT p.next_week,p.setup_sent,p.warned_expiry,a.started,a.connected,s.expires_at
+        FROM journal_preferences p LEFT JOIN acquisition a USING(owner_id)
+        LEFT JOIN subscriptions s USING(owner_id) WHERE p.owner_id=? AND p.reminders=1""", (uid,)).fetchone()
+    if not row:
+        return
+    week, sent, warned, started, first, expiry = row
+    active = connected(uid)
+    lines = []
+    if started and not first and not active and not sent and 86400 <= now-started < 172800:
+        lines.append("Подключение ещё не завершено. Откройте /start → «Подключить бота».")
+        sent = 1
+    if expiry and expiry != warned and uid != ADMIN_ID:
+        try:
+            remaining = datetime.fromisoformat(expiry).timestamp() - now
+        except ValueError:
+            remaining = 0
+        if 0 < remaining <= 86400:
+            lines.append("Подписка закончится в ближайшие сутки. Продление — /subscribe.")
+            warned = expiry
+    if active and week <= now:
+        total, deleted = db.execute("""SELECT count(*),coalesce(sum(deleted),0) FROM messages
+            WHERE owner_id=? AND julianday(date) BETWEEN julianday(?,'unixepoch')-7 AND julianday(?,'unixepoch')""",
+            (uid, now, now)).fetchone()
+        lines.append(f"За 7 дней в журнале сообщений — {total}. Из них удалено — {deleted}.")
+        week = now + 604800
+    if lines:
+        with db:
+            db.execute("UPDATE journal_preferences SET next_week=?,setup_sent=?,warned_expiry=? WHERE owner_id=?",
+                       (week, sent, warned, uid))
+        await bot.send_message(uid, "\n\n".join(lines), reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[nav("🔕 Выключить напоминания", "notify_off")]))
+
+
+async def maintenance(bot):
+    while True:
+        try:
+            rows = db.execute("SELECT owner_id,keep_days,reminders FROM journal_preferences WHERE keep_days>0 OR reminders=1").fetchall()
+            for uid, days, enabled in rows:
+                try:
+                    while days and purge_batch(uid, days)==100:
+                        await asyncio.sleep(.1)
+                    if enabled:
+                        await notify_owner(bot, uid, int(time.time()))
+                except (TelegramAPIError, TimeoutError, OSError, sqlite3.Error) as exc:
+                    print("Maintenance:", type(exc).__name__)
+                await asyncio.sleep(.08)
+        except sqlite3.Error as exc:
+            print("Maintenance database:", type(exc).__name__)
+        await asyncio.sleep(900)
+
+
 async def main():
     if not BOT_TOKEN:
         raise RuntimeError(
@@ -2108,6 +2244,7 @@ async def main():
     bot = Bot(BOT_TOKEN)
     async with bot:
         runner = await start_server(bot, sys.modules[__name__], PORT)
+        worker = asyncio.create_task(maintenance(bot))
         try:
             await set_commands(bot)
             await dp.start_polling(
@@ -2117,6 +2254,8 @@ async def main():
                 handle_as_tasks=True,
             )
         finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
             await runner.cleanup()
             db.close()
 
