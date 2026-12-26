@@ -97,6 +97,12 @@ def create_app(bot, core):
     async def page(request):
         return web.Response(text=html, content_type="text/html")
 
+    async def landing(request):
+        return web.FileResponse(Path(__file__).with_name("landing.html"))
+
+    async def demo_video(request):
+        return web.FileResponse(Path(__file__).with_name("welcome.mp4"))
+
     async def me(request):
         uid = request[uid_key]
         async with limit:
@@ -150,16 +156,23 @@ def create_app(bot, core):
                 dict(label=label, url=prefix + key)
                 for key, label in core.SOURCES.items() if key != "direct"
             ]
+            partners = core.partner_labels()
+            sources.extend(dict(label=label, url=prefix + key)
+                           for key, label in core.partner_labels(active_only=True).items())
             report = [
-                dict(label=core.SOURCES.get(row["source"], "Без метки"),
+                dict(label=partners.get(row["source"], core.SOURCES.get(row["source"], "Без метки")),
+                     commission=row["stars"] * core.PARTNER_PERCENT if row["source"] in partners else None,
                      starts=row["starts"], connected=row["connected"],
                      buyers=row["buyers"], stars=row["stars"])
                 for row in core.acquisition_report()
             ]
-            return web.json_response(dict(sources=sources, report=report))
+            return web.json_response(dict(sources=sources, report=report, site=core.WEBAPP_URL or None))
         count, connected, days = core.invite_stats(uid)
+        partner = core.partner_stats(uid)
+        if partner:
+            partner["url"] = prefix + partner.pop("source")
         return web.json_response(dict(
-            invited=count, connected=connected, days=days,
+            partner=partner, invited=count, connected=connected, days=days,
             bonus=core.CONNECTION_BONUS_DAYS,
             purchases=[dict(label=core.PLANS[key][0], days=n)
                        for key, n in core.REFERRAL_DAYS.items()],
@@ -206,6 +219,8 @@ def create_app(bot, core):
     app.on_response_prepare.append(headers)
     app.add_routes(
         [
+            web.get("/", landing),
+            web.get("/welcome.mp4", demo_video),
             web.get("/app", page),
             web.get("/api/me", me),
             web.get("/api/growth", growth),
