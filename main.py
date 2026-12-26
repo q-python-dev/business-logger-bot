@@ -149,6 +149,12 @@ def migrate_db():
         db.execute("""CREATE TABLE IF NOT EXISTS trial_reservations(
             owner_id INTEGER PRIMARY KEY, query_id TEXT, until_ts INTEGER)""")
         db.execute("CREATE INDEX IF NOT EXISTS charges_owner ON charges(owner_id)")
+        db.execute("""CREATE TABLE IF NOT EXISTS game_stats(
+            owner_id INTEGER PRIMARY KEY, starts INTEGER NOT NULL DEFAULT 0,
+            wins INTEGER NOT NULL DEFAULT 0, best INTEGER NOT NULL DEFAULT 0,
+            redemption TEXT UNIQUE)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS game_checkout(
+            owner_id INTEGER PRIMARY KEY, query_id TEXT NOT NULL, until_ts INTEGER NOT NULL)""")
         db.execute("""CREATE TABLE IF NOT EXISTS acquisition(
             owner_id INTEGER PRIMARY KEY, source TEXT NOT NULL,
             started INTEGER NOT NULL, connected INTEGER)""")
@@ -1390,6 +1396,17 @@ def mark_funnel(uid, stage):
         print("Funnel unavailable", type(exc).__name__)
 
 
+def game_funnel(since):
+    # Same cohort as the other steps. Count people, including repeat players once.
+    return db.execute("""
+        SELECT count(*) players, count(CASE WHEN g.wins>0 THEN 1 END) winners,
+               count(g.redemption) redeemed
+        FROM game_stats g JOIN funnel_users f USING(owner_id)
+        JOIN acquisition a USING(owner_id)
+        WHERE a.started >= ? AND a.owner_id != ? AND g.starts>0
+    """, (since, ADMIN_ID or 0)).fetchone()
+
+
 def funnel_counts(since=0):
     return dict(db.execute("""
         SELECT count(*) starts, count(f.guide) guide, count(a.connected) connected,
@@ -1410,7 +1427,8 @@ async def cmd_funnel(msg: Message):
     if arg and arg not in (["7"], ["30"]):
         return await msg.answer("Команды: /funnel, /funnel 7 или /funnel 30")
     days = int(arg[0]) if arg else 0
-    data = funnel_counts(int(time.time()) - days * 86400 if days else 0)
+    since = int(time.time()) - days * 86400 if days else 0
+    data = funnel_counts(since)
     period = f"за последние {days} дн." if days else "с запуска воронки"
     n = data["starts"]
     lines = [f"📊 Новые пользователи {period}", f"Первый запуск — {n}"]
@@ -1425,6 +1443,16 @@ async def cmd_funnel(msg: Message):
         lines.append("Каждый учтён один раз на шаг. Проценты от запусков. Шаги можно пропускать.")
     else:
         lines.append("За этот период новых запусков пока нет.")
+    players, winners, redeemed = game_funnel(since)
+    lines.extend(["🎮 Поймай сообщение", f"Играли — {players} · Победили — {winners}",
+                  f"Купили со скидкой — {redeemed}"])
+    if not days:
+        games, wins, used = db.execute("""
+            SELECT coalesce(sum(starts),0),coalesce(sum(wins),0),count(redemption)
+            FROM game_stats WHERE owner_id != ?
+        """, (ADMIN_ID or 0,)).fetchone()
+        lines.append(f"Все игроки за всё время, включая прежних пользователей — "
+                     f"запусков {games}, побед {wins}, покупок со скидкой {used}.")
     lines.append("Период по дате первого запуска. /funnel 7 · /funnel 30 · /funnel")
     await msg.answer("\n".join(lines))
 
@@ -1650,6 +1678,52 @@ async def cb_clear(cb: CallbackQuery):
 # ---------- подписка: меню и оплата ----------
 
 
+GAME_GOAL = 20
+MAIN_PLANS = ("month", "half", "year")
+
+
+def game_status(uid):
+    row = db.execute("SELECT best, wins, redemption FROM game_stats WHERE owner_id=?", (uid,)).fetchone()
+    paid = db.execute("SELECT 1 FROM charges WHERE owner_id=? AND plan IN ('month','half','year') LIMIT 1",
+                      (uid,)).fetchone()
+    sub = get_sub(uid)
+    if uid == ADMIN_ID:
+        reward = "admin"
+    elif row and row["redemption"]:
+        reward = "used"
+    elif paid or (sub and sub["plan"] in MAIN_PLANS):
+        reward = "ineligible"
+    elif row and row["wins"]:
+        reward = "ready"
+    else:
+        reward = "available"
+    return dict(best=row["best"] if row else 0, reward=reward, goal=GAME_GOAL)
+
+
+def game_start(uid):
+    with db:
+        db.execute("""INSERT INTO game_stats(owner_id,starts) VALUES(?,1)
+                      ON CONFLICT(owner_id) DO UPDATE SET starts=starts+1""", (uid,))
+
+
+def game_finish(uid, score):
+    won = score >= GAME_GOAL
+    with db:
+        db.execute("UPDATE game_stats SET best=max(best,?), wins=wins+? WHERE owner_id=?",
+                   (score, int(won), uid))
+    return dict(score=score, won=won, **game_status(uid))
+
+
+def game_price(plan):
+    return PLANS[plan][2] * 80 // 100
+
+
+def plan_price(plan, game):
+    if plan in MAIN_PLANS and game["reward"] == "ready":
+        return game_price(plan)
+    return PLANS[plan][2]
+
+
 async def show_sub_menu(bot: Bot, chat_id: int, uid: int, cb=None):
     mark_funnel(uid, "offers")
     lines = [USP, ""]
@@ -1666,7 +1740,11 @@ async def show_sub_menu(bot: Bot, chat_id: int, uid: int, cb=None):
         lines.append(
             "Одноразовые медиа · разовая оплата без автопродления. Срок добавляется к остатку."
         )
-        for plan, (label, days, price) in PLANS.items():
+        game = game_status(uid)
+        if game["reward"] == "ready":
+            lines.append("🎮 Скидка 20% учтена в ценах основных тарифов. Действует на одну покупку.")
+        for plan, (label, days, _) in PLANS.items():
+            price = plan_price(plan, game)
             if plan == "trial" and not is_trial_available(uid):
                 continue
             kb.append(
@@ -1713,11 +1791,13 @@ def can_buy(uid, plan):
 
 
 def invoice_args(owner_id, plan):
-    label, days, price = PLANS[plan]
+    label, days, regular = PLANS[plan]
+    price = plan_price(plan, game_status(owner_id))
+    suffix = ":game20" if price != regular else ""
     return dict(
         title=f"Ultra Modex · {label}",
         description=f"Одноразовые медиа · {days} дн. Без автопродления.",
-        payload=f"{plan}:{owner_id}",
+        payload=f"{plan}:{owner_id}{suffix}",
         currency="XTR",
         provider_token="",
         prices=[LabeledPrice(label=label, amount=price)],
@@ -1761,14 +1841,23 @@ async def cb_buy_year(cb: CallbackQuery, bot: Bot):
 
 def payment_plan(payment, uid):
     plan = payment.invoice_payload.partition(":")[0]
-    if (
-        plan in PLANS
-        and payment.invoice_payload == f"{plan}:{uid}"
-        and payment.currency == "XTR"
-        and payment.total_amount == PLANS[plan][2]
-    ):
+    if plan not in PLANS or payment.currency != "XTR":
+        return None
+    if payment.invoice_payload == f"{plan}:{uid}" and payment.total_amount == PLANS[plan][2]:
+        return plan
+    if (plan in MAIN_PLANS and payment.invoice_payload == f"{plan}:{uid}:game20"
+            and payment.total_amount == game_price(plan)):
         return plan
     return None
+
+
+def reserve_checkout(uid, query_id, trial):
+    now = int(time.time())
+    table = "trial_reservations" if trial else "game_checkout"
+    return db.execute(f"""INSERT INTO {table} VALUES(?,?,?)
+        ON CONFLICT(owner_id) DO UPDATE SET query_id=excluded.query_id,until_ts=excluded.until_ts
+        WHERE until_ts<=? OR query_id=excluded.query_id""",
+        (uid, query_id, now+300, now)).rowcount == 1
 
 
 @dp.pre_checkout_query()
@@ -1776,24 +1865,21 @@ async def pre_checkout(q: PreCheckoutQuery, bot: Bot):
     uid = q.from_user.id
     plan = payment_plan(q, uid)
     ok = can_buy(uid, plan)
-    if ok and plan == "trial":
-        now = int(time.time())
+    if ok:
         with db:
-            ok = (
-                db.execute(
-                    """INSERT INTO trial_reservations VALUES(?,?,?)
-                ON CONFLICT(owner_id) DO UPDATE SET query_id=excluded.query_id,until_ts=excluded.until_ts
-                WHERE until_ts<=? OR query_id=excluded.query_id""",
-                    (uid, q.id, now + 300, now),
-                ).rowcount
-                == 1
-            )
+            if plan == "trial":
+                ok = reserve_checkout(uid, q.id, True)
+            else:
+                status = game_status(uid)
+                ok = q.total_amount == plan_price(plan, status)
+                if ok and status["reward"] in ("available", "ready"):
+                    ok = reserve_checkout(uid, q.id, False)
     await bot.answer_pre_checkout_query(
         q.id,
         ok=ok,
         error_message=None
         if ok
-        else "Счёт недоступен. Проверьте /subscribe. После отмены пробного подождите 5 минут.",
+        else "Счёт недоступен. Обновите /subscribe. После отмены оплаты подождите до 5 минут.",
     )
 
 
@@ -1807,6 +1893,8 @@ async def on_payment(msg: Message, bot: Bot):
             "Не удалось сверить платёж. Сохраните квитанцию и обратитесь в /paysupport."
         )
     with db:
+        discounted = sp.invoice_payload.endswith(":game20")
+        invalid_reward = discounted and game_status(uid)["reward"] != "ready"
         inserted = db.execute(
             "INSERT INTO charges VALUES(?,?,?,?,?) ON CONFLICT(charge_id) DO NOTHING",
             (
@@ -1822,7 +1910,7 @@ async def on_payment(msg: Message, bot: Bot):
         duplicate_trial = plan == "trial" and bool(
             get_sub(uid) and get_sub(uid)["trial_used"]
         )
-        if duplicate_trial:
+        if duplicate_trial or invalid_reward:
             db.execute(
                 "DELETE FROM charges WHERE charge_id=?",
                 (sp.telegram_payment_charge_id,),
@@ -1830,18 +1918,25 @@ async def on_payment(msg: Message, bot: Bot):
         else:
             exp = activate_sub(uid, plan, PLANS[plan][1], plan == "trial", commit=False)
             reward_inviter(uid, plan, sp.telegram_payment_charge_id)
-            db.execute("DELETE FROM trial_reservations WHERE owner_id=?", (uid,))
-    if duplicate_trial:
+            if discounted:
+                db.execute("UPDATE game_stats SET redemption=? WHERE owner_id=?",
+                           (sp.telegram_payment_charge_id, uid))
+            if plan == "trial":
+                db.execute("DELETE FROM trial_reservations WHERE owner_id=?", (uid,))
+            else:
+                db.execute("DELETE FROM game_checkout WHERE owner_id=?", (uid,))
+    if duplicate_trial or invalid_reward:
+        reason = "Пробный тариф уже использован." if duplicate_trial else "Скидка недоступна."
         try:
             await bot.refund_star_payment(
                 user_id=uid, telegram_payment_charge_id=sp.telegram_payment_charge_id
             )
         except TelegramAPIError:
             return await msg.answer(
-                "Повторная оплата пробного тарифа. Для возврата свяжитесь с /paysupport."
+                reason + " Для возврата свяжитесь с /paysupport."
             )
         return await msg.answer(
-            "Пробный тариф уже использован. Повторный платёж возвращён."
+            reason + " Платёж возвращён."
         )
     await msg.answer(f"✅ {PLANS[plan][0]} · подписка до {exp:%d.%m.%Y %H:%M}.")
 

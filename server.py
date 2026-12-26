@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import math
+import secrets
 import sqlite3
 import time
 from datetime import datetime
@@ -73,6 +74,52 @@ def activity(path, uid):
         con.close()
 
 
+ROUND_MS = 20_000
+COUNTDOWN_MS = 2000
+GRACE_MS = 600
+
+
+class CatchRound:
+    """One live board per authenticated account in the bot's aiohttp process."""
+
+    def __init__(self, now):
+        self.token = secrets.token_urlsafe(18)
+        self.start = now + COUNTDOWN_MS / 1000
+        self.targets = []
+        self.hits = set()
+        self.score = 0
+        self.result = None
+        self.last_hit = -1000
+        rng = secrets.SystemRandom()
+        # Every board has 26 green and 13 red bubbles, without overlapping cells.
+        for group in range(13):
+            colors = [1, 1, -1]
+            rng.shuffle(colors)
+            for value in colors:
+                i = len(self.targets)
+                occupied = {b["cell"] for b in self.targets[-4:]}
+                cell = rng.choice([n for n in range(12) if n not in occupied])
+                self.targets.append(dict(cell=cell, at=i*480, until=i*480+1700, value=value))
+
+    def elapsed(self):
+        return round((time.monotonic() - self.start) * 1000)
+
+    def hit(self, index):
+        if type(index) is not int or not 0 <= index < len(self.targets):
+            raise web.HTTPBadRequest()
+        now = self.elapsed()
+        item = self.targets[index]
+        if index in self.hits:
+            return True
+        if (self.result or now - self.last_hit < 70
+                or not item["at"] <= now <= item["until"] + GRACE_MS):
+            return False
+        self.hits.add(index)
+        self.last_hit = now
+        self.score += item["value"]
+        return True
+
+
 def create_app(bot, core):
     html = Path(__file__).with_name("mini_app.html").read_text(encoding="utf-8")
     secret = core.BOT_TOKEN
@@ -136,8 +183,9 @@ def create_app(bot, core):
             except ValueError:
                 pass
         days = max(0, math.ceil((exp.timestamp() - time.time()) / 86400)) if exp else 0
+        game = core.game_status(uid)
         plans = [
-            dict(id=k, label=v[0], days=v[1], price=v[2])
+            dict(id=k, label=v[0], days=v[1], price=core.plan_price(k, game), regular=v[2])
             for k, v in core.PLANS.items()
             if core.can_buy(uid, k)
         ]
@@ -154,7 +202,7 @@ def create_app(bot, core):
                 days_left=days,
                 period=core.PLANS[plan][1] if plan in core.PLANS else None,
                 trial_available=core.is_trial_available(uid),
-                plans=plans,
+                plans=plans, game=game,
                 stats=stats,
                 active_connections=request[conn_key][1],
                 can_toggle=bool(request[conn_key][0]),
@@ -257,6 +305,44 @@ def create_app(bot, core):
             WHERE u.uid=? ORDER BY stamp DESC LIMIT 50""", (uid,uid,uid))
         return web.json_response(dict(series=series,history=[dict(r) for r in history],**core.preferences(uid)))
 
+    rounds = {}
+
+    async def game_start(request):
+        uid = request[uid_key]
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
+        old = rounds.get(uid)
+        if old and old.elapsed() < 0:
+            raise web.HTTPConflict(text="Раунд уже запускается. Попробуйте через пару секунд.")
+        board = CatchRound(time.monotonic())
+        core.game_start(uid)
+        rounds[uid] = board
+        # The expiry callback keeps no references to superseded boards.
+        def expire(token):
+            if uid in rounds and rounds[uid].token == token:
+                rounds.pop(uid)
+        asyncio.get_running_loop().call_later(90, expire, board.token)
+        return web.json_response(dict(token=board.token, targets=board.targets,
+                                      countdown=-board.elapsed(), duration=ROUND_MS,
+                                      goal=core.GAME_GOAL))
+
+    async def game_action(request):
+        event = await field(request, "event")
+        uid = request[uid_key]
+        board = rounds.get(uid)
+        if (not board or not isinstance(event, dict) or event.get("token") != board.token):
+            raise web.HTTPConflict(text="Раунд завершён или заменён. Начните новый.")
+        if set(event) == {"token", "hit"}:
+            accepted = board.hit(event["hit"])
+            return web.json_response(dict(accepted=accepted, score=board.score, count=len(board.hits)))
+        if set(event) != {"token", "finish"} or event["finish"] is not True:
+            raise web.HTTPBadRequest()
+        if board.elapsed() < ROUND_MS:
+            raise web.HTTPConflict(text="Раунд ещё идёт.")
+        if board.result is None:
+            board.result = core.game_finish(uid, board.score)
+        return web.json_response(board.result)
+
     async def offers_seen(request):
         core.mark_funnel(request[uid_key], "offers")
         return web.json_response({"ok": True})
@@ -295,6 +381,8 @@ def create_app(bot, core):
             web.get("/welcome.mp4", demo_video),
             web.get("/app", page),
             web.get("/api/me", me),
+            web.post("/api/game/start", game_start),
+            web.post("/api/game/action", game_action),
             web.get("/api/insights", insights),
             web.post("/api/promo", promo),
             web.post("/api/keep", keep),

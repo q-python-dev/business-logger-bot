@@ -295,6 +295,67 @@
           animation: none !important;
         }
       }
+      #arcade {
+        background: radial-gradient(ellipse at 98% 0%, #14575388, transparent 70%),
+          linear-gradient(135deg,#162838,#15162e);
+        border:1px solid #6affd337; overflow:hidden; position:relative;
+      }
+      #arcade h2 {margin:9px 0 4px; font-size:clamp(18px,5vw,22px); letter-spacing:-.6px}
+      #arcade small {color:#cedae9}
+      #arcade .row small {font-variant-numeric:tabular-nums; color:#89ffdf}
+      #arcLabel {font-size:12px; color:#92ffdf; font-weight:750; letter-spacing:1px}
+      #arcade .row:last-child {margin-top:16px}
+      #play, #again, #useReward {background:#84f7d1; color:#0d2430; border:0; justify-content:center}
+      #play {min-width:106px}
+      #prize {color:#8cffd2; font-weight:650; margin:4px 0 12px}
+      #arena {
+        margin:auto; padding:0; width:min(100%,480px); max-width:100%;
+        max-height:100dvh; border:1px solid #8a9aff33; border-radius:26px;
+        background:radial-gradient(ellipse at top,#35265b,transparent 58%),#101223;
+        color:white; overscroll-behavior:contain;
+      }
+      #arena::backdrop {background:#080916ed; }
+      #arena .inner {padding:18px;position:relative;overflow:hidden}
+      #arena h2 {margin:0;letter-spacing:-.6px; font-size:19px}
+      #arena .row button {padding:5px 11px}
+      #arena .hud {margin:15px 0 9px;font-size:21px;font-variant-numeric:tabular-nums}
+      #score {font-size:32px;color:#88ffda}
+      #clock {color:#cdc6ff}
+      #timer {background:#ffffff18;height:5px;border-radius:4px; overflow:hidden}
+      #timer div {height:100%;background:linear-gradient(90deg,#9565ff,#7cffe1);transform-origin:left}
+      #field {display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(4,1fr);
+        height:clamp(220px,min(53dvh,106vw),480px);gap:8px;margin:17px 0;touch-action:none;user-select:none;
+        -webkit-user-select:none;position:relative}
+      .slot {display:grid; place-items:center;background:#aba5ff09;border:1px solid #aaaaff13;
+        border-radius:18px;position:relative}
+      .slot:empty:after {content:"";width:6px;height:6px;border-radius:50%;background:#c9caff22}
+      .target {display:grid;grid-template:100% / 100%;place-items:center;position:absolute;inset:5%;width:90%;height:90%;
+        padding:0;border:0;min-height:0;background:transparent!important;touch-action:none}
+      .target span {display:grid;place-items:center;position:relative;
+        width:90%; height:86%; border-radius:21px 21px 21px 5px;
+        color:#004436;background:linear-gradient(145deg,#bcffed,#37e5aa);
+        box-shadow:0 6px 26px #23ffb936,inset 0 2px #ffffff90;
+        font-size:clamp(17px,6vw,27px);font-weight:850;animation:bubbleIn 1.7s both}
+      .target.bad span {background:linear-gradient(145deg,#ffb6b9,#ff5375);color:#61172f;
+        box-shadow:0 6px 26px #f62c5636,inset 0 2px #ffffff70;border-radius:21px 21px 5px 21px}
+      @keyframes bubbleIn {0%{opacity:0; transform:scale(.6)}10%{opacity:1; transform:scale(1.05)}
+        17%,75%{transform:scale(1);opacity:1}100%{opacity:.38;transform:scale(.75)}}
+      .burst {position:absolute;font-size:24px;pointer-events:none;animation:rise .37s forwards}
+      @keyframes rise {to{opacity:0;transform:translateY(-28px) scale(1.25)}}
+      #countdown {position:absolute;inset:0;display:grid;place-items:center;
+        font-weight:850;font-size:58px;color:#93ffe3;pointer-events:none}
+      #legend {text-align:center; font-size:14px;color:#ddd9ff}
+      #outcome {text-align:center;padding:30px 0 12px}
+      #outcome h3 {font-size:27px;margin:8px 0}
+      #outcome p {margin:8px auto 18px;max-width:330px;color:#d4d7ed}
+      #outcome button {width:100%;margin-top:10px;justify-content:center}
+      #useReward:not([hidden]) + #again {background:#ffffff12;color:white}
+      #medal {font-size:55px;line-height:1.3}
+      .spark {position:absolute;width:7px;height:14px;border-radius:2px;top:-18px;
+        pointer-events:none;animation:fall 1.6s ease-in forwards}
+      @keyframes fall {to{transform:translateY(600px) rotate(620deg)}}
+      @media (prefers-reduced-motion:reduce) {.target span,.spark,.burst{animation:none}}
+      @media (max-height:520px) {#arena .inner{padding:8px 14px}#field{height:56dvh;margin:5px 0}#arena .hud{margin:0}}
     </style>
   </head>
   <body>
@@ -394,8 +455,15 @@
           <div class="track"><div id="bar"></div></div>
           <small id="days"></small>
         </section>
+        <section id="arcade" hidden>
+          <div class="row"><b id="arcLabel">МИНИ-ИГРА</b><small id="record"></small></div>
+          <h2>Поймай сообщение</h2>
+          <small id="rewardText"></small>
+          <div class="row"><small>20 секунд · Бесплатно</small><button id="play">Играть →</button></div>
+        </section>
         <section id="offers">
           <h2 id="action"></h2>
+          <div id="prize" hidden>−20% на один основной тариф</div>
           <div id="choices"></div>
           <small class="note"
             >Разовая оплата в Telegram Stars. При продлении дни прибавятся к
@@ -453,6 +521,25 @@
       </div>
       <button id="reload">↻ Обновить статус</button>
     </main>
+    <dialog id="arena" aria-labelledby="arcName">
+      <div class="inner">
+        <div class="row"><h2 id="arcName">Поймай сообщение</h2>
+          <button id="sound" aria-label="Звук" aria-pressed="true">🔊</button>
+          <button id="leave" aria-label="Закрыть игру">✕</button>
+        </div>
+        <div id="round">
+          <div class="row hud"><div><b id="score">0</b> / <span id="goal">20</span></div><b id="clock">20 с</b></div>
+          <div id="timer"><div id="timebar"></div></div>
+          <div id="field"></div>
+          <div id="legend">Лови зелёные <b style="color:#84f7d1">+1</b> · Пропускай красные <b style="color:#ff809c">−1</b></div>
+        </div>
+        <div id="outcome" hidden aria-live="polite">
+          <div id="medal"></div><h3 id="resultTitle"></h3><p id="resultNote"></p>
+          <button id="useReward" hidden>Выбрать тариф со скидкой</button>
+          <button id="again">Сыграть ещё</button>
+        </div>
+      </div>
+    </dialog>
     <script>
       "use strict";
       const tg = window.Telegram?.WebApp;
@@ -461,6 +548,182 @@
       const labels = { trial: "✨", month: "🌙", half: "💎", year: "🚀" };
       let state,
         busy = false;
+      let currentRound = null, audioCtx, sounds = true;
+      const arena = el("arena");
+      function renderGame(game) {
+        el("arcade").hidden = !game;
+        if (!game) return;
+        el("record").textContent = "Рекорд · " + game.best;
+        el("goal").textContent = game.goal;
+        el("arcLabel").textContent = game.reward === "ready" ? "−20% АКТИВНО" : "МИНИ-ИГРА";
+        el("rewardText").textContent = {
+          admin: "Играй на рекорд. У администратора уже есть полный доступ.",
+          used: "Скидка использована. Сможешь побить свой рекорд?",
+          ineligible: "Играй на рекорд. Бонус доступен до первой покупки основного тарифа.",
+          available: "Набери " + game.goal + " очков и получи −20% на первую подписку от месяца. Попытки без ограничений.",
+          ready: "Цены уже снижены. Пробный тариф не расходует скидку."
+        }[game.reward];
+        el("prize").hidden = game.reward !== "ready";
+      }
+      function feedback(good) {
+        if (!sounds) return;
+        try {
+          if (tg?.isVersionAtLeast?.("6.1"))
+            tg.HapticFeedback?.impactOccurred(good ? "light" : "medium");
+        } catch {}
+        if (!audioCtx || audioCtx.state !== "running") return;
+        const osc = audioCtx.createOscillator(), vol = audioCtx.createGain(), t = audioCtx.currentTime;
+        osc.type = good ? "sine" : "triangle";
+        osc.frequency.setValueAtTime(good ? 510 : 210, t);
+        osc.frequency.exponentialRampToValueAtTime(good ? 960 : 82, t + .085);
+        vol.gain.setValueAtTime(.07, t);
+        vol.gain.exponentialRampToValueAtTime(.0001, t + .13);
+        osc.connect(vol).connect(audioCtx.destination);
+        osc.start(t);
+        osc.stop(t + .14);
+      }
+      el("sound").onclick = () => {
+        sounds = !sounds;
+        el("sound").textContent = sounds ? "🔊" : "🔇";
+        el("sound").setAttribute("aria-pressed", String(sounds));
+        feedback(true);
+      };
+      function clearRound() {
+        if (currentRound) cancelAnimationFrame(currentRound.frame);
+        currentRound = null;
+        el("field").replaceChildren();
+        arena.querySelectorAll(".spark").forEach(s => s.remove());
+      }
+      arena.oncancel = clearRound;
+      el("leave").onclick = () => { clearRound(); arena.close(); };
+      el("useReward").onclick = () => {
+        el("leave").click();
+        el("offers").scrollIntoView({block:"start"});
+      };
+      function celebrate() {
+        if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+        for (let i=0; i<44; i++) {
+          const s = document.createElement("i");
+          s.className = "spark";
+          s.style.left = Math.random()*100+"%";
+          s.style.background = ["#92ffe1","#b293ff","#ffd477","#ff85b4"][i%4];
+          s.style.animationDelay = Math.random()*.55+"s";
+          s.onanimationend = () => s.remove();
+          arena.firstElementChild.append(s);
+        }
+      }
+      function result(icon, title, note, ready=false) {
+        el("round").hidden = true;
+        el("outcome").hidden = false;
+        el("medal").textContent = icon;
+        el("resultTitle").textContent = title;
+        el("resultNote").textContent = note;
+        el("useReward").hidden = !ready;
+      }
+      async function finishRound(r) {
+        el("legend").textContent = "Сверяем результат…";
+        try {
+          await Promise.all(r.pending);
+          if (r !== currentRound) return;
+          const data = await api("game/action", {event:{token:r.token, finish:true}});
+          if (r !== currentRound) return;
+          const ready = data.reward === "ready";
+          const prize = ready ? "Скидка 20% доступна на одну покупку основного тарифа." : "";
+          const summary = data.won ? "Победа!" : "Ещё попытка?";
+          const missing = data.won ? "" : "До цели не хватило " + (data.goal-data.score) + ". ";
+          const note = "Счёт — " + data.score + ". Рекорд — " + data.best + ". " + missing + prize +
+            (r.lost ? " Часть нажатий не дошла до сервера." : "");
+          result(data.won ? "🏆" : "💬", summary, note, ready);
+          if (data.won) { feedback(true); celebrate(); }
+          renderGame(data);
+          el("again").disabled = el("useReward").disabled = true;
+          try { await refresh(); }
+          catch { notice("Обновите статус для проверки цен."); }
+          finally { el("again").disabled = el("useReward").disabled = false; }
+        } catch (err) {
+          if (r === currentRound) result("📶","Нет результата",err.message || "Откройте приложение снова.");
+        }
+      }
+      function showBubble(r, item, idx, slot) {
+        const b = document.createElement("button"), chip = document.createElement("span");
+        const good = item.value > 0;
+        b.className = good ? "target" : "target bad";
+        chip.textContent = good ? "+1" : "−1";
+        b.append(chip);
+        slot.replaceChildren(b);
+        b.onclick = () => {
+          if (currentRound !== r || !b.isConnected || performance.now()-r.zero > item.until) return;
+          b.remove();
+          feedback(good);
+          const burst = document.createElement("b");
+          burst.className = "burst";
+          burst.textContent = chip.textContent;
+          burst.style.color = good ? "#8ffbde" : "#ff82a8";
+          slot.append(burst);
+          setTimeout(() => burst.remove(),380);
+          const sent = api("game/action", {event:{token:r.token, hit:idx}}).then(data => {
+            if (r !== currentRound) return;
+            if (!data.accepted) r.lost = true;
+            if (data.count >= r.count) {
+              el("score").textContent = data.score;
+              r.count = data.count;
+            }
+          }).catch(() => { r.lost = true; });
+          r.pending.push(sent);
+        };
+        return b;
+      }
+      function animateRound(r) {
+        if (r !== currentRound) return;
+        const ms = performance.now() - r.zero;
+        const remaining = Math.max(0, r.duration - Math.max(0, ms));
+        el("clock").textContent = Math.ceil(remaining/1000) + " с";
+        el("timebar").style.transform = "scaleX(" + remaining/r.duration + ")";
+        r.counter.textContent = ms < 0 ? Math.ceil(-ms/1000) : "";
+        while (r.next < r.targets.length && r.targets[r.next].at <= ms) {
+          const idx = r.next++, item = r.targets[idx];
+          if (ms < item.until) r.active.push({until:item.until,
+            button:showBubble(r, item, idx, r.slots[item.cell])});
+        }
+        while (r.active.length && r.active[0].until <= ms) r.active.shift().button.remove();
+        if (remaining === 0) { finishRound(r); return; }
+        r.frame = requestAnimationFrame(() => animateRound(r));
+      }
+      async function playRound() {
+        if (busy) return;
+        clearRound();
+        if (!arena.open) arena.showModal();
+        try {
+          audioCtx ||= new (window.AudioContext || window.webkitAudioContext)();
+          audioCtx.resume().catch(()=>{});
+        } catch {}
+        const r = currentRound = {next:0, active:[], count:0, pending:[], slots:[]};
+        el("score").textContent = "0";
+        el("timebar").style.transform = "scaleX(1)";
+        el("clock").textContent = "20 с";
+        el("legend").textContent = "Лови зелёные +1 · Пропускай красные −1";
+        el("round").hidden = false;
+        el("outcome").hidden = true;
+        for (let i=0; i<12; i++) {
+          const slot=document.createElement("div");
+          slot.className="slot";
+          r.slots.push(slot);
+          el("field").append(slot);
+        }
+        r.counter=document.createElement("div");
+        r.counter.id="countdown";
+        r.counter.textContent="…";
+        el("field").append(r.counter);
+        try {
+          const init=await api("game/start", {});
+          if (r !== currentRound) return;
+          Object.assign(r, init, {zero:performance.now()+init.countdown});
+          animateRound(r);
+        } catch(err) {
+          if (r === currentRound) result("📶","Не удалось начать",err.message || "Попробуйте ещё раз.");
+        }
+      }
+      el("play").onclick = el("again").onclick = playRound;
       function theme() {
         const color = tg.themeParams?.button_color;
         if (color)
@@ -722,6 +985,7 @@
                 100,
                 (100 * s.days_left) / (s.period || s.days_left || 1),
               )) + "%";
+        renderGame(s.game);
         el("offers").hidden = admin;
         el("action").textContent = s.active
           ? "Продлить подписку"
@@ -738,6 +1002,12 @@
           title.append(days);
           price.className = "price";
           price.textContent = p.price + " ⭐";
+          if (p.regular > p.price) {
+            const old = document.createElement("s");
+            old.style.cssText="font-size:12px;color:#b1b5cd";
+            old.textContent = p.regular;
+            price.prepend(old," ");
+          }
           b.append(title, price);
           b.disabled = busy;
           b.onclick = () => run(() => buy(p.id));
