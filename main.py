@@ -142,6 +142,8 @@ def migrate_db():
         db.execute("""CREATE TABLE IF NOT EXISTS acquisition(
             owner_id INTEGER PRIMARY KEY, source TEXT NOT NULL,
             started INTEGER NOT NULL, connected INTEGER)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS funnel_users(
+            owner_id INTEGER PRIMARY KEY, guide INTEGER, offers INTEGER, invoice INTEGER)""")
         db.execute("""CREATE TABLE IF NOT EXISTS partners(
             owner_id INTEGER PRIMARY KEY, source TEXT UNIQUE NOT NULL,
             enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL)""")
@@ -1028,6 +1030,7 @@ async def setup_panel(cb: CallbackQuery, bot: Bot):
         return await panel(cb, "<b>✅ 3 из 3 · Подключение активно</b>\n\n"
                            "Проверьте журнал на тестовом сообщении в выбранном чате.",
                            InlineKeyboardMarkup(inline_keyboard=[nav("📊 Открыть журнал", "journal")]))
+    mark_funnel(uid, "guide")
     name = (await bot.me()).username
     rows = start_inline(name, uid).inline_keyboard
     copy_row = next(row for row in rows if row[0].text.startswith("Скопировать"))
@@ -1115,6 +1118,8 @@ def track_first_start(uid, text):
               AND NOT EXISTS (SELECT 1 FROM charges WHERE owner_id=?)
             ON CONFLICT(owner_id) DO NOTHING
         """, (uid, source, int(time.time()), uid, uid, uid))
+        if registration.rowcount == 1:
+            db.execute("INSERT OR IGNORE INTO funnel_users(owner_id) VALUES(?)", (uid,))
         if registration.rowcount == 1 and inviter is not None:
             db.execute("INSERT INTO referrals(invitee, inviter) VALUES(?,?)", (uid, inviter))
 
@@ -1274,6 +1279,56 @@ def acquisition_report():
     """).fetchall()
 
 
+def mark_funnel(uid, stage):
+    if uid == ADMIN_ID or stage not in ("guide", "offers", "invoice"):
+        return
+    try:
+        with db:
+            db.execute(f"UPDATE funnel_users SET {stage}=? WHERE owner_id=? AND {stage} IS NULL",
+                       (int(time.time()), uid))
+    except sqlite3.Error as exc:
+        print("Funnel unavailable", type(exc).__name__)
+
+
+def funnel_counts(since=0):
+    return dict(db.execute("""
+        SELECT count(*) starts, count(f.guide) guide, count(a.connected) connected,
+               count(f.offers) offers, count(f.invoice) invoice,
+               count(p.owner_id) buyers,
+               count(CASE WHEN f.invoice <= p.last_paid THEN p.owner_id END) paid_invoice
+        FROM funnel_users f JOIN acquisition a USING(owner_id)
+        LEFT JOIN (SELECT owner_id, max(paid_at) last_paid FROM charges GROUP BY owner_id) p USING(owner_id)
+        WHERE a.started >= ? AND a.owner_id != ?
+    """, (since, ADMIN_ID or 0)).fetchone())
+
+
+@dp.message(Command("funnel"))
+async def cmd_funnel(msg: Message):
+    if not ADMIN_ID or msg.chat.type != "private" or msg.from_user.id != ADMIN_ID:
+        return
+    arg = (msg.text or "").split()[1:]
+    if arg and arg not in (["7"], ["30"]):
+        return await msg.answer("Команды: /funnel, /funnel 7 или /funnel 30")
+    days = int(arg[0]) if arg else 0
+    data = funnel_counts(int(time.time()) - days * 86400 if days else 0)
+    period = f"за последние {days} дн." if days else "с запуска воронки"
+    n = data["starts"]
+    lines = [f"📊 Новые пользователи {period}", f"Первый запуск — {n}"]
+    if n:
+        for key, label in (("guide", "Открыли инструкцию"), ("connected", "Подключили чаты"),
+                           ("offers", "Открыли тарифы"), ("invoice", "Создали счёт"),
+                           ("buyers", "Оплатили")):
+            count = data[key]
+            lines.append(f"{label} — {count} ({count/n:.1%})")
+        if data["invoice"]:
+            lines.append(f"Из создавших счёт оплатили: {data['paid_invoice']} из {data['invoice']}")
+        lines.append("Каждый учтён один раз на шаг. Проценты от запусков. Шаги можно пропускать.")
+    else:
+        lines.append("За этот период новых запусков пока нет.")
+    lines.append("Период по дате первого запуска. /funnel 7 · /funnel 30 · /funnel")
+    await msg.answer("\n".join(lines))
+
+
 @dp.message(Command("traffic"))
 async def cmd_traffic(msg: Message, bot: Bot):
     if not ADMIN_ID or msg.from_user.id != ADMIN_ID:
@@ -1321,6 +1376,7 @@ async def cb_copy_username(cb: CallbackQuery, bot: Bot):
 @dp.message(Command("help"))
 async def cmd_help(msg: Message, bot: Bot):
     username = (await bot.me()).username
+    mark_funnel(msg.from_user.id, "guide")
     await send_card(bot, msg.chat.id, username, instructions(username), help_inline())
 
 
@@ -1335,6 +1391,7 @@ def instructions(username):
 @dp.callback_query(F.data == "full_help")
 async def cb_full_help(cb: CallbackQuery, bot: Bot):
     await cb.answer()
+    mark_funnel(cb.from_user.id, "guide")
     await panel(cb, instructions((await bot.me()).username), help_inline())
 
 
@@ -1488,6 +1545,7 @@ async def cb_clear(cb: CallbackQuery):
 
 
 async def show_sub_menu(bot: Bot, chat_id: int, uid: int, cb=None):
+    mark_funnel(uid, "offers")
     lines = [USP, ""]
     kb = []
     if uid == ADMIN_ID:
@@ -1564,6 +1622,7 @@ async def send_invoice_for(bot: Bot, chat_id: int, owner_id: int, plan: str):
     if not can_buy(owner_id, plan):
         return await show_sub_menu(bot, chat_id, owner_id)
     await bot.send_invoice(chat_id=chat_id, **invoice_args(owner_id, plan))
+    mark_funnel(owner_id, "invoice")
 
 
 @dp.callback_query(F.data == "buy_trial")
@@ -2123,6 +2182,7 @@ async def set_commands(bot: Bot):
 
     if ADMIN_ID:
         admin_cmds = public_cmds + [
+            BotCommand(command="funnel", description="Воронка от запуска до оплаты"),
             BotCommand(command="traffic", description="Источники новых пользователей"),
             BotCommand(command="stats", description="Статистика (админ)"),
             BotCommand(command="users", description="Пользователи (админ)"),
