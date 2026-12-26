@@ -82,7 +82,8 @@ GRACE_MS = 600
 class CatchRound:
     """One live board per authenticated account in the bot's aiohttp process."""
 
-    def __init__(self, now):
+    def __init__(self, now, level, rules):
+        self.level = level
         self.token = secrets.token_urlsafe(18)
         self.start = now + COUNTDOWN_MS / 1000
         self.targets = []
@@ -99,7 +100,7 @@ class CatchRound:
                 i = len(self.targets)
                 occupied = {b["cell"] for b in self.targets[-4:]}
                 cell = rng.choice([n for n in range(12) if n not in occupied])
-                self.targets.append(dict(cell=cell, at=i*480, until=i*480+1700, value=value))
+                self.targets.append(dict(cell=cell, at=i*480, until=i*480+rules["lifetime"], value=value))
 
     def elapsed(self):
         return round((time.monotonic() - self.start) * 1000)
@@ -311,10 +312,20 @@ def create_app(bot, core):
         uid = request[uid_key]
         if request.content_type != "application/json":
             raise web.HTTPUnsupportedMediaType()
+        try:
+            body = await request.json()
+        except (ValueError, LookupError, RecursionError):
+            raise web.HTTPBadRequest() from None
+        if not isinstance(body, dict) or set(body) - {"level"}:
+            raise web.HTTPBadRequest()
+        level = body.get("level", "easy")
+        if not isinstance(level, str) or level not in core.GAME_LEVELS:
+            raise web.HTTPBadRequest()
+        rules = core.GAME_LEVELS[level]
         old = rounds.get(uid)
         if old and old.elapsed() < 0:
             raise web.HTTPConflict(text="Раунд уже запускается. Попробуйте через пару секунд.")
-        board = CatchRound(time.monotonic())
+        board = CatchRound(time.monotonic(), level, rules)
         core.game_start(uid)
         rounds[uid] = board
         # The expiry callback keeps no references to superseded boards.
@@ -324,7 +335,7 @@ def create_app(bot, core):
         asyncio.get_running_loop().call_later(90, expire, board.token)
         return web.json_response(dict(token=board.token, targets=board.targets,
                                       countdown=-board.elapsed(), duration=ROUND_MS,
-                                      goal=core.GAME_GOAL))
+                                      goal=rules["goal"]))
 
     async def game_action(request):
         event = await field(request, "event")
@@ -340,7 +351,7 @@ def create_app(bot, core):
         if board.elapsed() < ROUND_MS:
             raise web.HTTPConflict(text="Раунд ещё идёт.")
         if board.result is None:
-            board.result = core.game_finish(uid, board.score)
+            board.result = core.game_finish(uid, board.score, board.level)
         return web.json_response(board.result)
 
     async def offers_seen(request):

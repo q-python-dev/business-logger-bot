@@ -482,6 +482,7 @@ class Growth(unittest.IsolatedAsyncioTestCase):
         with patch.object(server, "verify", return_value=801) as user, \
                 patch.object(server.CatchRound, "elapsed", return_value=-2000) as elapsed:
             async with TestClient(TestServer(server.create_app(AsyncMock(), m))) as client:
+                self.assertEqual((await client.post("/api/game/start", json={"level":"fake"})).status,400)
                 game = await (await client.post("/api/game/start", json={})).json()
                 token = game["token"]
 
@@ -508,3 +509,36 @@ class Growth(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((result["score"], result["reward"]), (25, "ready"))
                 self.assertEqual(m.db.execute("SELECT wins FROM game_stats WHERE owner_id=801").fetchone()[0],1)
                 self.assertEqual(m.game_status(802)["reward"], "available")
+
+    async def test_level_up(self):
+        uid = 812
+        bot = AsyncMock()
+        m.game_start(uid)
+        self.assertFalse(m.game_finish(uid, 23, "hard")["won"])
+        self.assertEqual(m.game_finish(uid, 20)["discount"], 20)
+        self.assertEqual(m.game_finish(uid, 22, "medium")["discount"], 25)
+        old = m.invoice_args(uid, "month")
+        self.assertEqual(old["prices"][0].amount, 56)
+        self.assertEqual(m.game_finish(uid, 24, "hard")["discount"], 30)
+        self.assertEqual(m.game_finish(uid, 26)["discount"], 30)
+        self.assertEqual(m.game_finish(uid, 0, "hard")["discount"], 30)
+        self.assertEqual([m.invoice_args(uid, k)["prices"][0].amount for k in m.PLANS],
+                         [13,52,245,434])
+        q = SimpleNamespace(id="C", from_user=SimpleNamespace(id=uid), currency="XTR",
+                            telegram_payment_charge_id="higher")
+        for payload, amount, ok in [(old["payload"],56,False),("month:812:game35",48,False),
+                                    ("month:812:game30",52,True)]:
+            q.invoice_payload, q.total_amount = payload, amount
+            await m.pre_checkout(q, bot)
+            self.assertEqual(bot.answer_pre_checkout_query.await_args.kwargs["ok"], ok)
+        await m.on_payment(SimpleNamespace(from_user=q.from_user,successful_payment=q,answer=AsyncMock()),bot)
+        self.assertEqual(m.game_status(uid)["reward"], "used")
+        self.assertEqual(m.invoice_args(uid, "month")["prices"][0].amount,75)
+
+    def test_existing_game_wins(self):
+        m.db.execute("ALTER TABLE game_stats DROP COLUMN discount")
+        m.db.execute("INSERT INTO game_stats(owner_id, wins) VALUES(801,1)")
+        m.db.commit()
+        m.migrate_db()
+        m.migrate_db()
+        self.assertEqual(m.game_status(801)["discount"],20)
