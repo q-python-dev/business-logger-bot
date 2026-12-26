@@ -249,3 +249,21 @@ class Growth(unittest.IsolatedAsyncioTestCase):
         admin.text="/partner off 901"
         await m.cmd_partner(admin, bot)
         self.assertIsNone(m.partner_stats(901))
+
+    async def test_video_delivery(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        import server
+
+        async with TestClient(TestServer(server.create_app(AsyncMock(), m))) as client:
+            page = await client.get("/")
+            policy = page.headers["Content-Security-Policy"].split("; ")
+            self.assertIn("media-src 'self'", policy)
+            self.assertIn("default-src 'none'", policy)
+            self.assertIn('src="/welcome.mp4"', await page.text())
+            video = await client.get("/welcome.mp4", headers={"Range": "bytes=0-31"})
+            self.assertEqual(video.status, 206)
+            self.assertEqual(video.content_type, "video/mp4")
+            self.assertEqual((await video.read())[4:8], b"ftyp")
+            app = await client.get("/app")
+            self.assertIn("connect-src 'self'", app.headers["Content-Security-Policy"])
+            self.assertNotIn("media-src", app.headers["Content-Security-Policy"])
