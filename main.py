@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNotFound
 from aiogram.filters import Command
 from aiogram.types import (
     BusinessConnection,
@@ -20,6 +20,16 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaAnimation,
+    InputMediaPhoto,
+    InputRichBlockPhoto,
+    InputRichBlockAnimation,
+    InputRichBlockButtons,
+    InputRichBlockParagraph,
+    InputRichMessage,
+    RichMessageButton,
+    RichTextBold,
+    RichTextCode,
     KeyboardButton,
     LabeledPrice,
     Message,
@@ -769,19 +779,17 @@ def share_button(username, payload):
     )
 
 
-def start_inline(bot_username: str, owner_id=None):
+def copy_username_button(bot_username):
+    label = f"Скопировать @{bot_username}"
     try:
         from aiogram.types import CopyTextButton
+        return InlineKeyboardButton(text=label, copy_text=CopyTextButton(text=f"@{bot_username}"))
+    except (ImportError, ValueError):
+        return InlineKeyboardButton(text=label, callback_data="copy_username")
 
-        copy_btn = InlineKeyboardButton(
-            text=f"Скопировать @{bot_username}",
-            copy_text=CopyTextButton(text=f"@{bot_username}"),
-        )
-    except Exception as e:
-        print("CopyTextButton недоступен, fallback на callback:", e)
-        copy_btn = InlineKeyboardButton(
-            text=f"Скопировать @{bot_username}", callback_data="copy_username"
-        )
+
+def start_inline(bot_username: str, owner_id=None):
+    copy_btn = copy_username_button(bot_username)
     return InlineKeyboardMarkup(
         inline_keyboard=[
             nav("⚡ Подключить бота" if not connected(owner_id) else "✅ Проверить подключение", "setup"),
@@ -987,16 +995,87 @@ def nav(label, action):
     return [InlineKeyboardButton(text=label, callback_data=action)]
 
 
+def home_rows():
+    primary = app_rows("Открыть приложение") or [nav("Последние события", "menu_last")]
+    return [
+        *primary,
+        [InlineKeyboardButton(text="🔗 Подключение", callback_data="setup"),
+         InlineKeyboardButton(text="💎 Подписка", callback_data="sub_menu")],
+        [InlineKeyboardButton(text="🎁 Пригласить друга", callback_data="invite"),
+         InlineKeyboardButton(text="💬 Помощь", callback_data="full_help")],
+        nav("⚙️ Настройки", "journal"),
+    ]
+
+
+def rich_paragraph(text):
+    # Parse only the two tags emitted by our panels, before unescaping user text.
+    parts = []
+    pos = 0
+    for match in re.finditer(r"<(b|code)>(.*?)</\1>", text):
+        if pos < match.start():
+            parts.append(html.unescape(text[pos:match.start()]))
+        kind = RichTextBold if match[1] == "b" else RichTextCode
+        parts.append(kind(text=html.unescape(match[2])))
+        pos = match.end()
+    if pos < len(text):
+        parts.append(html.unescape(text[pos:]))
+    return InputRichBlockParagraph(text=parts[0] if len(parts) == 1 else parts)
+
+
+def rich_panel(text, rows, banner=None, *, main_menu=False):
+    blocks = [banner] if banner else []
+    blocks.extend(rich_paragraph(line) for line in text.split("\n\n") if line.strip())
+    for i, row in enumerate(rows):
+        buttons = [
+            RichMessageButton(
+                text=b.text, callback_data=b.callback_data, url=b.url,
+                web_app=b.web_app, copy_text=b.copy_text,
+                style="success" if main_menu and i == 0 else
+                      "danger" if b.callback_data == "confirm_clear" else None,
+            )
+            for b in row
+        ]
+        blocks.append(InputRichBlockButtons(buttons=buttons))
+    return InputRichMessage(blocks=blocks)
+
+
+def rich_home(uid, banner=None):
+    detail = ("🟢 Подключено. Журнал доступен в настройках."
+              if connected(uid) else "Чтобы начать, подключи бота к чатам.")
+    return rich_panel("<b>👋 Главное меню</b>\n\n" + detail, home_rows(),
+                      banner, main_menu=True)
+
+
+def current_banner(message):
+    for block in message.rich_message.blocks:
+        if block.type == "animation":
+            return InputRichBlockAnimation(animation=InputMediaAnimation(media=block.animation.file_id))
+        if block.type == "photo" and block.photo:
+            return InputRichBlockPhoto(photo=InputMediaPhoto(media=block.photo[-1].file_id))
+    return None
+
+
+async def edit_rich_panel(message, content):
+    try:
+        return await message.edit_text(rich_message=content, parse_mode=None)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
 async def panel(cb, text, reply_markup=None, back="home"):
-    from aiogram.exceptions import TelegramBadRequest
     msg = cb.message
     rows = list(reply_markup.inline_keyboard) if reply_markup else []
     if back:
-        if back == "home" and msg.reply_markup and any(
-            b.callback_data == "menu_status" for row in msg.reply_markup.inline_keyboard for b in row
-        ):
+        if msg.rich_message:
+            previous = [b.buttons for b in msg.rich_message.blocks if b.type == "buttons"]
+        else:
+            previous = msg.reply_markup.inline_keyboard if msg.reply_markup else []
+        if back == "home" and any(b.callback_data == "menu_status" for row in previous for b in row):
             back = "journal"
         rows.append(nav("‹ Назад", back))
+    if msg.rich_message:
+        return await edit_rich_panel(msg, rich_panel(text, rows, current_banner(msg)))
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
     try:
         if msg.animation or msg.photo or msg.video or msg.document:
@@ -1032,8 +1111,7 @@ async def setup_panel(cb: CallbackQuery, bot: Bot):
                            InlineKeyboardMarkup(inline_keyboard=[nav("📊 Открыть журнал", "journal")]))
     mark_funnel(uid, "guide")
     name = (await bot.me()).username
-    rows = start_inline(name, uid).inline_keyboard
-    copy_row = next(row for row in rows if row[0].text.startswith("Скопировать"))
+    copy_row = [copy_username_button(name)]
     await panel(cb, f"<b>Шаг 2 из 3 · Подключите чаты</b>\n\n"
                 f"✅ Бот запущен\n"
                 f"1. Скопируйте <code>@{name}</code>.\n"
@@ -1047,6 +1125,8 @@ async def setup_panel(cb: CallbackQuery, bot: Bot):
 @dp.callback_query(F.data == "home")
 async def home(cb: CallbackQuery, bot: Bot):
     await cb.answer()
+    if cb.message.rich_message:
+        return await edit_rich_panel(cb.message, rich_home(cb.from_user.id, current_banner(cb.message)))
     await panel(cb, welcome_caption(cb.from_user.id), start_inline((await bot.me()).username, cb.from_user.id), None)
 
 
@@ -1062,13 +1142,33 @@ async def promo_help(cb: CallbackQuery):
     await panel(cb, "🎟 <b>Активация промокода</b>\n\nОтправьте <code>/promo КОД</code>, заменив КОД своим промокодом. Дни добавятся к остатку подписки.", back="sub_menu")
 
 
+def welcome_banners(sources, username):
+    for source in sources:
+        yield InputRichBlockAnimation(animation=InputMediaAnimation(media=source))
+    card = ensure_card(username)
+    if card:
+        yield InputRichBlockPhoto(photo=InputMediaPhoto(media=FSInputFile(card)))
+    yield None
+
+
 async def send_welcome(bot, chat_id, username):
-    caption = welcome_caption(chat_id)
-    kb = start_inline(username, chat_id)
     path = ROOT / WELCOME_VIDEO_PATH
     sources = [WELCOME_VIDEO_URL] if WELCOME_VIDEO_URL else []
     if path.is_file():
         sources.append(FSInputFile(path))
+    # Button blocks belong to the message body. No reply_markup on this path.
+    for banner in welcome_banners(sources, username):
+        try:
+            return await bot.send_rich_message(
+                chat_id=chat_id, rich_message=rich_home(chat_id, banner)
+            )
+        except TelegramNotFound:
+            break
+        except (TelegramBadRequest, OSError) as exc:
+            print("Rich welcome rejected:", type(exc).__name__, banner.type if banner else "text")
+
+    caption = welcome_caption(chat_id)
+    kb = start_inline(username, chat_id)
     for source in sources:
         try:
             return await bot.send_animation(
@@ -1392,7 +1492,10 @@ def instructions(username):
 async def cb_full_help(cb: CallbackQuery, bot: Bot):
     await cb.answer()
     mark_funnel(cb.from_user.id, "guide")
-    await panel(cb, instructions((await bot.me()).username), help_inline())
+    name = (await bot.me()).username
+    await panel(cb, instructions(name), InlineKeyboardMarkup(inline_keyboard=[
+        [copy_username_button(name)], nav("🎬 Как это работает", "welcome"), [support_button()]
+    ]))
 
 
 @dp.message(Command("paysupport"))
@@ -1488,10 +1591,13 @@ async def cb_toggle_log_own(cb: CallbackQuery):
         return await cb.answer("Сначала подключите бота", show_alert=True)
     new_val = not get_log_own(uid)
     set_log_own(uid, new_val)
-    try:
-        await cb.message.edit_reply_markup(reply_markup=menu_inline(uid))
-    except Exception:
-        pass
+    if cb.message.rich_message:
+        await panel(cb, "📊 <b>Журнал и настройки</b>", menu_inline(uid), None)
+    else:
+        try:
+            await cb.message.edit_reply_markup(reply_markup=menu_inline(uid))
+        except TelegramBadRequest:
+            pass
     await cb.answer(
         f"Логирование моих действий: {'ВКЛ' if new_val else 'ВЫКЛ'}", show_alert=False
     )
