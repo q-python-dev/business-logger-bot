@@ -123,6 +123,7 @@ def create_app(bot, core):
         return web.json_response(
             dict(
                 active=active,
+                bonus_days=core.CONNECTION_BONUS_DAYS,
                 plan=plan,
                 label=name,
                 expires_at=exp.isoformat() if exp else None,
@@ -136,6 +137,34 @@ def create_app(bot, core):
                 log_own=core.get_log_own(uid),
             )
         )
+
+    async def growth(request):
+        uid = request[uid_key]
+        try:
+            username = (await bot.me()).username
+        except (TelegramAPIError, TimeoutError):
+            raise web.HTTPServiceUnavailable() from None
+        prefix = f"https://t.me/{username}?start="
+        if uid == core.ADMIN_ID:
+            sources = [
+                dict(label=label, url=prefix + key)
+                for key, label in core.SOURCES.items() if key != "direct"
+            ]
+            report = [
+                dict(label=core.SOURCES.get(row["source"], "Без метки"),
+                     starts=row["starts"], connected=row["connected"],
+                     buyers=row["buyers"], stars=row["stars"])
+                for row in core.acquisition_report()
+            ]
+            return web.json_response(dict(sources=sources, report=report))
+        count, connected, days = core.invite_stats(uid)
+        return web.json_response(dict(
+            invited=count, connected=connected, days=days,
+            bonus=core.CONNECTION_BONUS_DAYS,
+            purchases=[dict(label=core.PLANS[key][0], days=n)
+                       for key, n in core.REFERRAL_DAYS.items()],
+            url=prefix + core.invite_payload(uid),
+        ))
 
     async def field(request, name):
         if request.content_type != "application/json":
@@ -179,6 +208,7 @@ def create_app(bot, core):
         [
             web.get("/app", page),
             web.get("/api/me", me),
+            web.get("/api/growth", growth),
             web.post("/api/invoice", invoice),
             web.post("/api/toggle_log_own", toggle),
         ]

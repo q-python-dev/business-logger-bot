@@ -1111,14 +1111,18 @@ def reward_inviter(uid, plan, charge_id):
     extend_inviter(inviter, days)
 
 
-async def show_invites(bot, uid, cb=None):
-    username = (await bot.me()).username
-    payload = invite_payload(uid)
-    count, connected, days = db.execute(
+def invite_stats(uid):
+    return db.execute(
         """SELECT COUNT(*), COUNT(c.invitee), COALESCE(SUM(r.days + COALESCE(c.days, 0)), 0)
            FROM referrals r LEFT JOIN referral_connections c ON c.invitee=r.invitee
            WHERE r.inviter=?""", (uid,)
     ).fetchone()
+
+
+async def show_invites(bot, uid, cb=None):
+    username = (await bot.me()).username
+    payload = invite_payload(uid)
+    count, connected, days = invite_stats(uid)
     terms = (
         "У администратора бессрочный доступ. Переходы по общей ссылке видны в /traffic."
         if uid == ADMIN_ID else

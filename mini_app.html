@@ -228,6 +228,46 @@
         width: 100%;
         margin-top: 16px;
       }
+      #switcher, .actions, .numbers {
+        display: grid;
+        gap: 6px;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      #switcher {
+        padding: 4px;
+        background: #101222;
+        border-radius: 17px;
+        margin-top: 16px;
+      }
+      #switcher button, .actions button, #tryEdit {
+        justify-content: center;
+        font-size: 14px;
+        padding: 10px 6px;
+      }
+      #switcher button { background: transparent; color: #b6bad7; border: 0 }
+      #switcher button[aria-pressed="true"] { background: #363657; color: white }
+      #growth, #demo {
+        background: radial-gradient(circle at 98% 0%, #493690, transparent 190px), #191b2b;
+      }
+      #growth h2, #demo h2 { font-size: 23px; letter-spacing: -.6px; margin: 0 0 6px }
+      .numbers { grid-template-columns: repeat(3,minmax(0,1fr)); margin: 18px 0 }
+      .numbers div { background:#0b0c1e85; border-radius:13px; padding: 10px 2px; text-align:center }
+      .numbers b { font-size:24px; color:#98e9ff; overflow-wrap:anywhere }
+      .numbers small { font-size:12px; overflow-wrap:anywhere }
+      #growth input, #growth select {
+        color: #e7e7fc; background: #111426; border:1px solid #ffffff25; border-radius:12px;
+        width:100%; padding: 12px; font-size:16px; margin: 6px 0 10px;
+      }
+      #sendLink, #tryEdit { background:linear-gradient(110deg,#5a48d4,#7945df); color:white }
+      #copyStatus { color:#91f0fd; margin-top:8px }
+      .source { padding:12px 0; border-top: 1px solid var(--border) }
+      .source small { margin-top:5px }
+      .bubble { background:#323957; border-radius:16px 16px 16px 3px; padding:13px; margin: 16px 0 }
+      #tryEdit { width:100% }
+      #diff { background:#101325; padding:14px; border-left:3px solid #87dafa; margin:12px 0; border-radius:8px }
+      #diff b { color:#89eaff }
+      #demo ol { padding-left:20px; font-size:14px }
+      #demo li { margin: 8px 0 }
       [hidden] {
         display: none !important;
       }
@@ -257,7 +297,64 @@
         <button id="close">Закрыть</button>
       </header>
       <div id="notice" role="status">Загружаем данные…</div>
+      <section id="demo" hidden>
+        <small>Демо · вымышленный чат</small>
+        <h2>Что увидит бот?</h2>
+        <div class="bubble" id="sample">Жду макет в пятницу</div>
+        <div aria-live="polite">
+          <div id="diff" hidden><b>Сообщение изменено</b><br>Было — в пятницу<br>Стало — в четверг</div>
+        </div>
+        <button id="tryEdit">Изменить срок в примере</button>
+        <h3>Как подключить журнал</h3>
+        <ol>
+          <li>Откройте настройки Telegram → «Изменить» → «Автоматизация чатов».</li>
+          <li>Добавьте <strong>@Ultra_Modex_bot</strong> и выберите чаты с согласия собеседников.</li>
+          <li>Вернитесь сюда и нажмите «Обновить статус».</li>
+        </ol>
+        <small>Журнал работает с момента подключения. Старые правки он не восстановит.</small>
+      </section>
       <div id="content" hidden>
+        <nav id="switcher" aria-label="Разделы">
+          <button id="homeTab" aria-pressed="true">Обзор</button>
+          <button id="growthTab" aria-pressed="false">Пригласить</button>
+        </nav>
+        <section id="growth" hidden>
+          <small id="loading" role="status"></small>
+          <div id="growthData" hidden>
+            <div id="personal">
+              <h2 id="bonusTitle"></h2>
+              <small>Друг должен впервые запустить бота по вашей ссылке и подключить его к аккаунту. Бонус придёт один раз, даже без покупки.</small>
+              <div class="numbers">
+                <div><b id="invited"></b><small>Запуски</small></div>
+                <div><b id="connected"></b><small>Подключили</small></div>
+                <div><b id="earned"></b><small>Дней</small></div>
+              </div>
+              <strong>За первую покупку основного тарифа</strong>
+              <small id="rewards"></small>
+              <small class="note">За пробный тариф и повторные покупки бонусов нет.</small>
+            </div>
+            <div id="adminPanel" hidden>
+              <h2>Откуда приходят люди</h2>
+              <small>С начала учёта · источник первого запуска</small>
+              <div class="numbers">
+                <div><b id="starts"></b><small>Запуски</small></div>
+                <div><b id="linked"></b><small>Подключили</small></div>
+                <div><b id="buyers"></b><small>Покупатели</small></div>
+              </div>
+              <div id="report"></div>
+              <label for="channel">Площадка для размещения</label>
+              <select id="channel"></select>
+            </div>
+            <label for="link"><small class="note">Ссылка на бота</small></label>
+            <input id="link" readonly />
+            <div class="actions">
+              <button id="copyLink">Скопировать</button>
+              <button id="sendLink">Поделиться</button>
+            </div>
+            <small id="copyStatus" role="status"></small>
+          </div>
+        </section>
+        <div id="overview">
         <section id="hero">
           <div class="row"><small>Моя подписка</small><b id="badge"></b></div>
           <h1 id="plan"></h1>
@@ -292,6 +389,7 @@
           </button>
           <small id="hint"></small>
         </section>
+        </div>
       </div>
       <button id="reload">↻ Обновить статус</button>
     </main>
@@ -327,7 +425,11 @@
           signal: AbortSignal.timeout(15000),
         });
         if (!response.ok) {
-          if ([401, 403].includes(response.status)) el("content").hidden = true;
+          if ([401, 403].includes(response.status)) {
+            el("content").hidden = true;
+            el("demo").hidden = response.status !== 403;
+            if (response.status === 403) throw Error("");
+          }
           if ([401, 403, 409].includes(response.status))
             throw Error(await response.text());
           throw Error("Не удалось выполнить запрос. Попробуйте ещё раз.");
@@ -356,9 +458,92 @@
           disable(false);
         }
       }
+      function selectTab(growth) {
+        el("homeTab").setAttribute("aria-pressed", !growth);
+        el("growthTab").setAttribute("aria-pressed", growth);
+        el("overview").hidden = growth;
+        el("growth").hidden = !growth;
+      }
+      function setLink(url) {
+        el("link").value = url;
+        el("copyStatus").textContent = "";
+      }
+      async function showGrowth() {
+        selectTab(true);
+        el("growthData").hidden = true;
+        el("loading").textContent = "Загружаем статистику…";
+        let data;
+        try {
+          data = await api("growth");
+        } finally {
+          el("loading").textContent = "";
+        }
+        const admin = Array.isArray(data.report);
+        el("personal").hidden = admin;
+        el("adminPanel").hidden = !admin;
+        if (admin) {
+          const total = key => data.report.reduce((sum, item) => sum + item[key], 0);
+          el("starts").textContent = total("starts");
+          el("linked").textContent = total("connected");
+          el("buyers").textContent = total("buyers");
+          const report = el("report");
+          report.textContent = data.report.length ? "" : "Пока нет новых запусков.";
+          for (const r of data.report) {
+            const row = document.createElement("div");
+            row.className = "source";
+            row.textContent = r.label + " · " + r.stars + " ⭐";
+            const info = document.createElement("small");
+            info.textContent = "Запуски " + r.starts + " · Подключили " + r.connected + " · Купили " + r.buyers;
+            row.append(info);
+            report.append(row);
+          }
+          const channel = el("channel"), previous = channel.value;
+          channel.replaceChildren(...data.sources.map(x => new Option(x.label, x.url)));
+          if (data.sources.some(x => x.url === previous)) channel.value = previous;
+          channel.onchange = () => setLink(channel.value);
+          setLink(channel.value);
+        } else {
+          el("bonusTitle").textContent = "+" + data.bonus + " дня за друга";
+          el("invited").textContent = data.invited;
+          el("connected").textContent = data.connected;
+          el("earned").textContent = data.days;
+          el("rewards").textContent = data.purchases.map(p => p.label + " +" + p.days + " дн.").join(" · ");
+          setLink(data.url);
+        }
+        el("growthData").hidden = false;
+      }
+      el("tryEdit").onclick = () => {
+        const edited = el("diff").hidden;
+        el("diff").hidden = !edited;
+        el("sample").textContent = edited ? "Жду макет в четверг" : "Жду макет в пятницу";
+        el("tryEdit").textContent = edited ? "Вернуть исходное сообщение" : "Изменить срок в примере";
+      };
+      el("homeTab").onclick = () => { selectTab(false); notice(""); };
+      el("growthTab").onclick = () => run(showGrowth);
+      el("copyLink").onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(el("link").value);
+          el("copyStatus").textContent = "Ссылка скопирована";
+        } catch {
+          el("link").focus();
+          el("link").select();
+          el("copyStatus").textContent = "Скопируйте выделенную ссылку вручную.";
+        }
+      };
+      el("sendLink").onclick = () => {
+        const params = new URLSearchParams({
+          url: el("link").value,
+          text: "Ultra Modex показывает изменения в заранее подключённых чатах Telegram. Подключайте с согласия собеседников.",
+        });
+        const share = "https://t.me/share/url?" + params;
+        if (tg?.isVersionAtLeast?.("6.1")) tg.openTelegramLink(share);
+        else window.location.href = share;
+      };
       async function refresh() {
         const s = (state = await api("me"));
         const admin = s.plan === "admin";
+        el("demo").hidden = true;
+        el("growthTab").textContent = admin ? "Трафик" : "Друзья +" + (s.bonus_days || 3) + " дн.";
         el("content").hidden = false;
         el("badge").textContent = s.active ? "● Активна" : "Не активна";
         el("badge").classList.toggle("active", s.active);
@@ -410,6 +595,7 @@
         el("hint").textContent = s.can_toggle
           ? "Уведомления о ваших правках и удалениях."
           : "Сначала подключите бота к чатам.";
+        if (!el("growth").hidden) await showGrowth();
       }
       async function buy(plan) {
         if (!tg.isVersionAtLeast("6.1"))
