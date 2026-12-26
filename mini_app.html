@@ -268,6 +268,24 @@
       #diff b { color:#89eaff }
       #demo ol { padding-left:20px; font-size:14px }
       #demo li { margin: 8px 0 }
+      main { padding-bottom:calc(110px + env(safe-area-inset-bottom)) }
+      #switcher { position:fixed; z-index:5; bottom:calc(10px + env(safe-area-inset-bottom)); left:50%;
+        transform:translateX(-50%); width:min(500px,96%); grid-template-columns:repeat(4,1fr);
+        border:1px solid #ffffff24; background:#141629f5; box-shadow:0 6px 32px #0009; gap:0 }
+      #switcher button { font-size:12px; padding:6px 1px; min-height:54px; flex-direction:column; gap:3px }
+      #switcher button::before { content:attr(data-icon); font-size:19px; line-height:1 }
+      #switcher button[aria-pressed=true], #activate { background:linear-gradient(130deg,#5046ce,#7343d3) }
+      #chart {display:flex; align-items:end; gap:3px; height:132px; margin:16px 0 6px;
+        background:repeating-linear-gradient(0deg,#ffffff12 0 1px,transparent 1px 33px)}
+      #chart button {padding:0; border:none; min-width:0; flex:1; height:100%; align-items:end; background:none}
+      #chart i {width:100%;border-radius:6px 6px 2px 2px; background:linear-gradient(#86edff,#7454fc)}
+      #chart button[aria-pressed=true] i {background:#fff}
+      #settings input,#settings select {width:100%; padding:12px; font-size:16px; border-radius:12px; border:1px solid #ffffff24; color:white; background:#101225; margin:10px 0}
+      #settings button {width:100%; justify-content:center}
+      #consent {padding:12px; border:1px solid #ffbd7e; border-radius:14px; color:#ffddbb}
+      #history p {border-top:1px solid var(--border); padding-top:10px}
+      #periods button[aria-pressed=true] {background:#454088}
+      #switcher button {overflow-wrap:anywhere}
       [hidden] {
         display: none !important;
       }
@@ -315,8 +333,10 @@
       </section>
       <div id="content" hidden>
         <nav id="switcher" aria-label="Разделы">
-          <button id="homeTab" aria-pressed="true">Обзор</button>
-          <button id="growthTab" aria-pressed="false">Пригласить</button>
+          <button data-icon="◈" id="homeTab" aria-pressed="true">Обзор</button>
+          <button data-icon="▥" id="activityTab" aria-pressed="false">Журнал</button>
+          <button data-icon="↗" id="growthTab" aria-pressed="false">Друзья</button>
+          <button data-icon="⚙" id="settingsTab" aria-pressed="false">Настройки</button>
         </nav>
         <section id="growth" hidden>
           <small id="loading" role="status"></small>
@@ -382,6 +402,19 @@
             остатку.</small
           >
         </section>
+        <button id="promoShortcut" class="note">🎟 Ввести промокод</button>
+        </div>
+        <div id="activity" hidden>
+          <section>
+            <div class="row"><h2>Активность</h2><div class="actions" id="periods">
+              <button id="seven">7 дн.</button><button id="thirty">30 дн.</button>
+            </div></div>
+            <b id="periodTotal"></b>
+            <div id="chart"></div>
+            <div class="row"><small id="rangeStart"></small><small id="rangeEnd"></small></div>
+            <p id="selected" aria-live="polite"></p>
+            <small>Сообщения в журнале по дате отправки, UTC. Нажмите столбец, чтобы посмотреть день.</small>
+          </section>
         <section>
           <h2>Журнал</h2>
           <div class="grid">
@@ -396,6 +429,21 @@
             >* Оценка по медиа без файла. Сюда попадают и ошибки
             загрузки.</small
           >
+        </section></div>
+        <div id="settings" hidden>
+        <section id="promoBox"><h2>Промокод</h2>
+          <input id="code" maxlength="32" aria-label="Промокод" placeholder="Код из акции" autocomplete="off">
+          <button id="activate">Активировать</button>
+        </section>
+        <section><h2>История бонусов</h2><small>Последние 50 начислений</small><div id="history"></div></section>
+        <section><h2>Срок хранения журнала</h2>
+          <small>Возраст сообщения считается с момента отправки. Проверка каждые 15 минут.</small>
+          <select id="keep" aria-label="Срок хранения"><option value="0">Без автоочистки</option><option value="7">7 дней</option><option value="30">30 дней</option><option value="90">90 дней</option></select>
+          <div id="consent" hidden><p id="warning"></p><div class="actions"><button id="cancel">Отмена</button><button id="confirm">Подтвердить</button></div></div>
+        </section>
+        <section><h2>Уведомления</h2>
+          <small>Напоминание о подключении, окончании подписки и сводка за неделю.</small>
+          <button id="notify" class="note"></button>
           <button id="toggle" role="switch" aria-checked="false">
             Логировать мои действия<i></i>
           </button>
@@ -470,18 +518,85 @@
           disable(false);
         }
       }
-      function selectTab(growth) {
-        el("homeTab").setAttribute("aria-pressed", !growth);
-        el("growthTab").setAttribute("aria-pressed", growth);
-        el("overview").hidden = growth;
-        el("growth").hidden = !growth;
+      let insight, period = 7;
+      function selectTab(tab) {
+        for (const [view, id] of Object.entries({overview:"home",growth:"growth",activity:"activity",settings:"settings"})){
+          el(view).hidden = tab !== view;
+          el(id+"Tab").setAttribute("aria-pressed",tab===view);
+        }
+        window.scrollTo(0,0);
       }
+      function draw() {
+        const rows=insight.series.slice(-period);
+        const max=Math.max(1,...rows.map(x=>x.count));
+        el("seven").setAttribute("aria-pressed",period===7);
+        el("thirty").setAttribute("aria-pressed",period===30);
+        el("periodTotal").textContent="Сообщений за период — "+rows.reduce((n,x)=>n+x.count,0);
+        const label=x=>x.day.split("-").reverse().join(".");
+        el("rangeStart").textContent=label(rows[0]);
+        el("rangeEnd").textContent=label(rows[rows.length-1]);
+        el("chart").replaceChildren();
+        for(const x of rows){
+          const button=document.createElement("button"), bar=document.createElement("i");
+          bar.style.height=x.count?Math.max(3,100*x.count/max)+"%":"2px";
+          if(!x.count) bar.style.opacity=".25";
+          button.append(bar);
+          button.title=label(x)+" · "+x.count+" сообщ.";
+          button.setAttribute("aria-label",button.title);
+          button.onclick=()=>{
+            for(const b of el("chart").children)b.setAttribute("aria-pressed",b===button);
+            el("selected").textContent=button.title;
+          };
+          el("chart").append(button);
+        }
+        el("chart").lastChild.onclick();
+      }
+      function prefs(data) {
+        Object.assign(insight,data);
+        el("keep").value=String(insight.keep_days);
+        el("consent").hidden=true;
+        el("notify").textContent=insight.reminders?"Отключить напоминания":"Включить напоминания";
+      }
+      async function details(tab){
+        insight=await api("insights");
+        selectTab(tab);
+        draw();
+        prefs(insight);
+        el("history").textContent=insight.history.length?"":"Начислений пока нет.";
+        for(const x of insight.history){
+          const item=document.createElement("p");
+          item.textContent=new Date(x.stamp*1000).toLocaleDateString("ru-RU")+" · "+x.reason+" · +"+x.days+" дн.";
+          el("history").append(item);
+        }
+      }
+      el("seven").onclick=()=>{period=7;draw()};
+      el("thirty").onclick=()=>{period=30;draw()};
+      el("activityTab").onclick=()=>run(()=>details("activity"));
+      el("settingsTab").onclick=el("promoShortcut").onclick=()=>run(()=>details("settings"));
+      el("keep").onchange=()=>{
+        const n=Number(el("keep").value);
+        el("consent").hidden=n===insight.keep_days;
+        el("warning").textContent=n?"Записи и файлы старше "+n+" дн. будут удаляться безвозвратно, включая уже сохранённые. Продолжить?":"Отключить автоочистку? Уже удалённые записи не восстановятся.";
+      };
+      el("cancel").onclick=()=>prefs(insight);
+      el("confirm").onclick=()=>run(async()=>{
+        prefs(await api("keep",{days:Number(el("keep").value)}));
+        notice("Срок хранения обновлён.");
+      });
+      el("notify").onclick=()=>run(async()=>prefs(await api("reminders",{value:!insight.reminders})));
+      el("activate").onclick=()=>run(async()=>{
+        const code=el("code").value.trim();
+        if(!code)return notice("Введите промокод.");
+        const result=await api("promo",{code});
+        if(result.message.startsWith("✅")){el("code").value="";await refresh()}
+        notice(result.message);
+      });
       function setLink(url) {
         el("link").value = url;
         el("copyStatus").textContent = "";
       }
       async function showGrowth() {
-        selectTab(true);
+        selectTab("growth");
         el("growthData").hidden = true;
         el("loading").textContent = "Загружаем статистику…";
         let data;
@@ -547,7 +662,7 @@
         el("sample").textContent = edited ? "Жду макет в четверг" : "Жду макет в пятницу";
         el("tryEdit").textContent = edited ? "Вернуть исходное сообщение" : "Изменить срок в примере";
       };
-      el("homeTab").onclick = () => { selectTab(false); notice(""); };
+      el("homeTab").onclick = () => { selectTab("overview"); notice(""); };
       el("growthTab").onclick = () => run(showGrowth);
       el("copyLink").onclick = async () => {
         try {
@@ -572,7 +687,8 @@
         const s = (state = await api("me"));
         const admin = s.plan === "admin";
         el("demo").hidden = true;
-        el("growthTab").textContent = admin ? "Трафик" : "Друзья +" + (s.bonus_days || 3) + " дн.";
+        el("growthTab").textContent = admin ? "Трафик" : "Друзья";
+        el("promoShortcut").hidden=el("promoBox").hidden=admin;
         el("content").hidden = false;
         el("badge").textContent = s.active ? "● Активна" : "Не активна";
         el("badge").classList.toggle("active", s.active);
@@ -625,6 +741,8 @@
           ? "Уведомления о ваших правках и удалениях."
           : "Сначала подключите бота к чатам.";
         if (!el("growth").hidden) await showGrowth();
+        else if(!el("settings").hidden) await details("settings");
+        else if(!el("activity").hidden) await details("activity");
       }
       async function buy(plan) {
         if (!tg.isVersionAtLeast("6.1"))

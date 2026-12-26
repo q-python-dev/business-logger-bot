@@ -60,6 +60,19 @@ def counts(path, uid):
         con.close()
 
 
+def activity(path, uid):
+    con = sqlite3.connect(path, timeout=3)
+    try:
+        rows = con.execute("""WITH RECURSIVE dates(day) AS (
+            SELECT date('now','-29 days') UNION ALL SELECT date(day,'+1 day') FROM dates WHERE day<date('now')
+        ), totals AS (SELECT date(date) AS day, count(*) AS n FROM messages
+            WHERE owner_id=? AND date(date)>=date('now','-29 days') GROUP BY date(date))
+        SELECT dates.day,coalesce(totals.n,0) FROM dates LEFT JOIN totals USING(day) ORDER BY dates.day""", (uid,))
+        return [dict(day=d, count=n) for d,n in rows]
+    finally:
+        con.close()
+
+
 def create_app(bot, core):
     html = Path(__file__).with_name("mini_app.html").read_text(encoding="utf-8")
     secret = core.BOT_TOKEN
@@ -195,6 +208,55 @@ def create_app(bot, core):
             raise web.HTTPBadRequest()
         return body[name]
 
+    attempts = {}
+
+    async def promo(request):
+        uid = request[uid_key]
+        code = await field(request, "code")
+        if uid == core.ADMIN_ID or not isinstance(code, str) or not 1 <= len(code) <= 32:
+            raise web.HTTPBadRequest()
+        now = time.monotonic()
+        if len(attempts) > 500:
+            for k in list(attempts):
+                if attempts[k][0] <= now:
+                    del attempts[k]
+        until, tries = attempts.get(uid, (0, 0))
+        if now >= until:
+            until, tries = now + 60, 0
+        if tries >= 5:
+            raise web.HTTPConflict(text="Подождите минуту перед следующей попыткой.")
+        attempts[uid] = until, tries+1
+        return web.json_response({"message": core.promo_action(uid, [code.strip()])})
+
+    async def keep(request):
+        uid = request[uid_key]
+        days = await field(request, "days")
+        if type(days) is not int or days not in (0,7,30,90):
+            raise web.HTTPBadRequest()
+        with core.db:
+            core.db.execute("""INSERT INTO journal_preferences(owner_id,keep_days) VALUES(?,?)
+                ON CONFLICT(owner_id) DO UPDATE SET keep_days=excluded.keep_days""", (uid, days))
+        return web.json_response(core.preferences(uid))
+
+    async def reminders(request):
+        uid = request[uid_key]
+        value = await field(request, "value")
+        if type(value) is not bool:
+            raise web.HTTPBadRequest()
+        core.set_reminders(uid, value)
+        return web.json_response(core.preferences(uid))
+
+    async def insights(request):
+        uid = request[uid_key]
+        async with limit:
+            series = await asyncio.to_thread(activity, core.DB_PATH, uid)
+        history = core.db.execute("""SELECT 'Подключение друга' reason,c.days,c.rewarded_at stamp
+            FROM referral_connections c JOIN referrals r USING(invitee) WHERE r.inviter=?
+            UNION ALL SELECT 'Покупка друга',days,rewarded_at FROM referrals WHERE inviter=? AND days>0
+            UNION ALL SELECT 'Промокод',p.days,u.used_at FROM promo_uses u JOIN promo_codes p USING(code)
+            WHERE u.uid=? ORDER BY stamp DESC LIMIT 50""", (uid,uid,uid))
+        return web.json_response(dict(series=series,history=[dict(r) for r in history],**core.preferences(uid)))
+
     async def invoice(request):
         uid = request[uid_key]
         plan = await field(request, "plan")
@@ -228,6 +290,10 @@ def create_app(bot, core):
             web.get("/welcome.mp4", demo_video),
             web.get("/app", page),
             web.get("/api/me", me),
+            web.get("/api/insights", insights),
+            web.post("/api/promo", promo),
+            web.post("/api/keep", keep),
+            web.post("/api/reminders", reminders),
             web.get("/api/growth", growth),
             web.post("/api/invoice", invoice),
             web.post("/api/toggle_log_own", toggle),
