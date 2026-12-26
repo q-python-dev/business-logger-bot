@@ -774,14 +774,18 @@ def start_inline(bot_username: str, owner_id=None):
         )
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            nav("📊 Журнал и настройки", "journal"),
             [copy_btn],
-            [InlineKeyboardButton(text="🎬 Как это работает", callback_data="welcome")],
-            [InlineKeyboardButton(text="💎 Подписка", callback_data="sub_menu")],
+            [
+                InlineKeyboardButton(text="🎬 Как это работает", callback_data="welcome"),
+                InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help"),
+            ],
             *app_rows(),
+            nav("📊 Журнал и настройки", "journal"),
+            [
+                InlineKeyboardButton(text="💎 Подписка", callback_data="sub_menu"),
+                support_button(),
+            ],
             [share_button(bot_username, invite_payload(owner_id))],
-            [InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help")],
-            [support_button()],
         ]
     )
 
@@ -801,15 +805,19 @@ def menu_inline(owner_id: int):
     sub_label = "💎 Подписка: активна" if sub else "💎 Подписка: нет"
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="📊 Статус", callback_data="menu_status")],
-            [InlineKeyboardButton(text="🕘 Последние логи", callback_data="menu_last")],
+            [
+                InlineKeyboardButton(text="📊 Статус", callback_data="menu_status"),
+                InlineKeyboardButton(text="🕘 Последние логи", callback_data="menu_last"),
+            ],
             [InlineKeyboardButton(text=toggle_label, callback_data="toggle_log_own")],
             [InlineKeyboardButton(text=sub_label, callback_data="sub_menu")],
             *app_rows("📱 Приложение"),
             [InlineKeyboardButton(text="🎁 Пригласить друзей", callback_data="invite")],
-            [InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help")],
+            [
+                InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help"),
+                support_button(),
+            ],
             [InlineKeyboardButton(text="🧹 Очистить базу", callback_data="menu_clear")],
-            [support_button()],
             nav("‹ Главное меню", "home"),
         ]
     )
@@ -962,8 +970,8 @@ async def send_card(bot, chat_id, username, caption, kb):
 
 HOME = (
     "<b>Ultra Modex · Главное меню</b>\n\n"
-    "Получайте уведомления об изменениях и удалениях в подключённых чатах.\n\n"
-    "Начните с кнопки «Инструкция». Если бот уже подключён, откройте журнал."
+    "Я сообщу, если в подключённом чате изменят или удалят сообщение.\n\n"
+    "Для подключения откройте <b>«Инструкцию»</b>. Ведите журнал с согласия собеседников."
 )
 
 
@@ -2037,5 +2045,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
-
