@@ -178,3 +178,45 @@ class Growth(unittest.IsolatedAsyncioTestCase):
         m.migrate_db()
         m.upsert_conn("again", 902, 902, True)
         self.assertIsNone(m.get_sub(901))
+
+    async def test_mini_app_growth(self):
+        import hashlib
+        import hmac
+        import json
+        from urllib.parse import urlencode
+
+        from aiohttp.test_utils import TestClient, TestServer
+        import server
+
+        token = "12345:test"
+        def headers(uid):
+            fields = {"user": json.dumps({"id": uid}), "auth_date": str(int(m.time.time()))}
+            key = hmac.digest(b"WebAppData", token.encode(), hashlib.sha256)
+            check = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
+            fields["hash"] = hmac.digest(key, check.encode(), hashlib.sha256).hex()
+            return {"X-Telegram-Init-Data": urlencode(fields)}
+
+        bot = AsyncMock()
+        bot.me.return_value = SimpleNamespace(username="Ultra_Modex_bot")
+        with patch.object(m, "BOT_TOKEN", token):
+            app = server.create_app(bot, m)
+        async with TestClient(TestServer(app)) as client:
+            url = "/api/growth"
+            self.assertEqual((await client.get(url)).status, 401)
+            self.assertEqual((await client.get(url, headers=headers(801))).status, 403)
+            m.upsert_conn("owner", 801, 801, True)
+            m.track_first_start(802, "/start " + m.invite_payload(801))
+            m.upsert_conn("friend", 802, 802, True)
+            await self.pay(802, "month", "paid")
+            owner = await (await client.get(url + "?uid=77", headers=headers(801))).json()
+            self.assertEqual((owner["invited"], owner["connected"], owner["days"]), (1, 1, 10))
+            self.assertEqual(owner["url"], "https://t.me/Ultra_Modex_bot?start=" + m.invite_payload(801))
+            self.assertNotIn("report", owner)
+            friend = await (await client.get(url, headers=headers(802))).json()
+            self.assertNotEqual(owner["url"], friend["url"])
+            self.assertEqual(friend["days"], 0)
+            admin = await (await client.get(url, headers=headers(77))).json()
+            self.assertNotIn("url", admin)
+            self.assertEqual(admin["report"], [dict(label=m.SOURCES["share"], starts=1,
+                                                     connected=1, buyers=1, stars=75)])
+            self.assertIn("https://t.me/Ultra_Modex_bot?start=ig", [o["url"] for o in admin["sources"]])
