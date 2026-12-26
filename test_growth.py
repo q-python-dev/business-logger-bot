@@ -421,3 +421,90 @@ class Growth(unittest.IsolatedAsyncioTestCase):
             bot.send_rich_message.side_effect = m.TelegramNotFound(method=None, message="unknown method")
             await m.send_welcome(bot, 803, "Ultra_Modex_bot")
             bot.send_photo.assert_awaited_once()
+
+    async def test_game_checkout(self):
+        uid = 903
+        bot = AsyncMock()
+        m.track_first_start(uid, "/start ig")
+        m.game_start(uid)
+        self.assertEqual(m.game_finish(uid, 19)["reward"], "available")
+        m.game_start(uid)
+        self.assertEqual(m.game_finish(uid, 20)["reward"], "ready")
+        self.assertEqual([m.invoice_args(uid, k)["prices"][0].amount for k in m.PLANS],
+                         [13, 60, 280, 496])
+        await self.pay(uid, "trial", "trial")
+        self.assertEqual(m.game_status(uid)["reward"], "ready")
+        q = SimpleNamespace(id="A", from_user=SimpleNamespace(id=uid),
+                            currency="XTR", telegram_payment_charge_id="game")
+        for payload, amount, ok in [("month:903",75,False), ("month:902:game20",60,False),
+                                    ("trial:903:game20",13,False), ("month:903:game20",1,False),
+                                    ("month:903:game20",60,True)]:
+            q.invoice_payload, q.total_amount = payload, amount
+            await m.pre_checkout(q, bot)
+            self.assertEqual(bot.answer_pre_checkout_query.await_args.kwargs["ok"], ok)
+        q.id = "B"
+        await m.pre_checkout(q, bot)
+        self.assertFalse(bot.answer_pre_checkout_query.await_args.kwargs["ok"])
+        msg = SimpleNamespace(from_user=q.from_user, successful_payment=q, answer=AsyncMock())
+        await m.on_payment(msg, bot)
+        expiry = m.get_sub(uid)["expires_at"]
+        await m.on_payment(msg, bot)
+        bot.refund_star_payment.assert_not_awaited()
+        self.assertEqual(m.get_sub(uid)["expires_at"], expiry)
+        self.assertEqual(tuple(m.game_funnel(0)), (1,1,1))
+        self.assertEqual(m.acquisition_report()[0]["stars"], 73)
+        m.game_start(uid)
+        self.assertEqual(m.game_finish(uid, 25)["reward"], "used")
+        self.assertEqual(m.invoice_args(uid, "year")["prices"][0].amount, 620)
+        await m.pre_checkout(q, bot)
+        self.assertFalse(bot.answer_pre_checkout_query.await_args.kwargs["ok"])
+        q.telegram_payment_charge_id = "late"
+        await m.on_payment(msg, bot)
+        bot.refund_star_payment.assert_awaited_once()
+        self.assertEqual(m.get_sub(uid)["expires_at"], expiry)
+
+    async def test_game_existing_customer(self):
+        await self.pay(806, "month", "earlier")
+        for uid, expected in ((806, "ineligible"), (77, "admin")):
+            m.game_start(uid)
+            self.assertEqual(m.game_finish(uid, 24)["reward"], expected)
+            self.assertEqual(m.invoice_args(uid, "month")["prices"][0].amount, 75)
+            m.game_start(uid)
+            self.assertEqual(m.game_finish(uid, 11)["best"], 24)
+
+    async def test_board(self):
+        import server
+        from aiohttp.test_utils import TestClient, TestServer
+
+        m.upsert_conn("A", 801, 801, True)
+        m.upsert_conn("B", 802, 802, True)
+        path = "/api/game/action"
+        with patch.object(server, "verify", return_value=801) as user, \
+                patch.object(server.CatchRound, "elapsed", return_value=-2000) as elapsed:
+            async with TestClient(TestServer(server.create_app(AsyncMock(), m))) as client:
+                game = await (await client.post("/api/game/start", json={})).json()
+                token = game["token"]
+
+                async def post(**fields):
+                    return await client.post(path, json={"event": dict(token=token, **fields)})
+
+                self.assertEqual((await post(score=100)).status,400)
+                self.assertEqual((await post(finish=True)).status,409)
+                self.assertFalse((await (await post(hit=0)).json())["accepted"])
+                user.return_value = 802
+                self.assertEqual((await post(hit=0)).status,409)
+                user.return_value = 801
+                score = 0
+                for i, item in enumerate(game["targets"]):
+                    if item["value"] < 0 and i > 2:
+                        continue
+                    elapsed.return_value = item["at"] + 200
+                    score += item["value"]
+                    for _ in range(2):
+                        self.assertEqual((await (await post(hit=i)).json())["score"],score)
+                elapsed.return_value = 20100
+                for _ in range(2):
+                    result = await (await post(finish=True)).json()
+                    self.assertEqual((result["score"], result["reward"]), (25, "ready"))
+                self.assertEqual(m.db.execute("SELECT wins FROM game_stats WHERE owner_id=801").fetchone()[0],1)
+                self.assertEqual(m.game_status(802)["reward"], "available")
