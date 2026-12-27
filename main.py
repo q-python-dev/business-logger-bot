@@ -1900,7 +1900,8 @@ async def show_sub_menu(bot: Bot, chat_id: int, uid: int, cb=None):
             )
     if vpn.ENABLED:
         lines.append("\nVPN и Premium доступны отдельно через /vpn.")
-        kb.insert(0, nav("🌐 VPN и Premium", "vpn_menu"))
+        label = "🎁 VPN · 3 дня бесплатно" if vpn.status(sys.modules[__name__], uid)["free_available"] else "🌐 VPN и Premium"
+        kb.insert(0, nav(label, "vpn_menu"))
     kb.append(nav("🎟 Промокод", "promo_help"))
     kb.extend(app_rows())
     kb.append([support_button()])
@@ -1920,6 +1921,9 @@ def vpn_menu(uid):
         return "VPN временно недоступен.", None
     lines = ["🌐 <b>Ultra Modex VPN · Польша</b>", "До 3 устройств · без автопродления"]
     rows = []
+    if info["free_available"]:
+        lines.append("🎁 Попробуй VPN на 72 часа без оплаты. Срок начнётся по нажатию.")
+        rows.append(nav("🎁 Активировать 3 дня VPN", "vpn_free"))
     if info["active"] or info["admin"]:
         lines.append("Админ-доступ" if info["admin"] else
                      "VPN до " + datetime.fromtimestamp(info["expires"]).strftime("%d.%m.%Y %H:%M"))
@@ -1945,12 +1949,17 @@ async def cmd_vpn(msg: Message):
         await msg.answer(text, parse_mode="HTML", reply_markup=kb)
 
 
-@dp.callback_query(F.data.in_({"vpn_menu", "vpn_link"}) | F.data.startswith("order:"))
+@dp.callback_query(F.data.in_({"vpn_menu", "vpn_link", "vpn_free"}) | F.data.startswith("order:"))
 async def vpn_callback(cb: CallbackQuery, bot: Bot):
     uid = cb.from_user.id
     core = sys.modules[__name__]
     if not cb.message or cb.message.chat.id != uid or not vpn.ENABLED:
         return await cb.answer("Открой /vpn в личном чате с ботом.")
+    if cb.data == "vpn_free":
+        granted = vpn.claim_free(core, uid)
+        await cb.answer("VPN на 3 дня активирован!" if granted else "Бесплатный период уже недоступен.")
+        text, kb = vpn_menu(uid)
+        return await panel(cb, text, kb, back=None)
     await cb.answer()
     if cb.data == "vpn_link":
         try:
