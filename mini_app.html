@@ -987,7 +987,7 @@
           channel.onchange = () => setLink(channel.value);
           setLink(channel.value);
         } else {
-          el("bonusTitle").textContent = "+" + data.bonus + " дня за друга";
+          el("bonusTitle").textContent = "+" + data.bonus + " дня Standard" + (vpnState ? " и 2 дня VPN" : "") + " за друга";
           el("invited").textContent = data.invited;
           el("connected").textContent = data.connected;
           el("earned").textContent = data.days;
