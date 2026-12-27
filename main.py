@@ -1261,6 +1261,8 @@ def reward_connection(uid, now):
     )
     if awarded.rowcount == 1:
         extend_inviter(row[0], CONNECTION_BONUS_DAYS)
+        if vpn.ENABLED:
+            vpn.referral_bonus(sys.modules[__name__], row[0])
         award_milestones(row[0], invite_stats(row[0])[1], now)
 
 
@@ -1300,7 +1302,7 @@ async def show_invites(bot, uid, cb=None):
         if uid == ADMIN_ID else
         "Друг должен впервые запустить бота по твоей ссылке. "
         f"Как только он подключит бота к аккаунту в Telegram Business, "
-        f"ты получишь +{CONNECTION_BONUS_DAYS} дня подписки без покупки. Один раз за друга.\n\n"
+        f"ты получишь +{CONNECTION_BONUS_DAYS} дня подписки{' и 2 дня VPN' if vpn.ENABLED else ''} без покупки. Один раз за друга.\n\n"
         "За 5, 10 и 25 подключённых друзей дополнительно +5, +14 и +30 дней соответственно.\n\n"
         "Дополнительно за его первую покупку основного тарифа\n"
         "Месяц — +7 дней · Полгода — +14 дней · Год — +30 дней\n"
