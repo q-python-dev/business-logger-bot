@@ -29,7 +29,7 @@ class VPN(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(vpn.verify(pay(plan, price), 22))
                 self.assertIsNone(vpn.verify(pay(plan, price+1), 21))
         self.assertFalse(vpn.available(m, 77, "vpn_month"))
-        self.assertEqual(len(m.vpn_menu(21)[1].inline_keyboard), 9)
+        self.assertEqual(len(m.vpn_menu(21)[1].inline_keyboard), 10)
 
     def test_terms(self):
         self.assertEqual(vpn.record(m, 21, pay()), "paid")
@@ -74,5 +74,40 @@ class VPN(unittest.IsolatedAsyncioTestCase):
                 res = await http.post("/api/vpn_invoice", json={"plan":"vpn_month"})
                 self.assertEqual(res.status, 200)
                 self.assertEqual(bot.create_invoice_link.await_args.kwargs["payload"], "vpn_month:21")
+                for expected in [True, False]:
+                    res = await http.post("/api/vpn_free", json={"activate": True})
+                    self.assertEqual(await res.json(), {"granted": expected})
                 verify.return_value = 22
+                res = await http.post("/api/vpn_free", json={"activate": True})
+                self.assertEqual(res.status, 403)
                 self.assertEqual((await http.post("/api/vpn_link", json={})).status, 403)
+
+    def test_free_once(self):
+        with patch.object(vpn.time, "time", return_value=2000000000):
+            self.assertTrue(vpn.status(m, 21)["free_available"])
+            self.assertTrue(vpn.claim_free(m, 21))
+            self.assertFalse(vpn.claim_free(m, 21))
+            self.assertEqual(vpn.access(m, 21)["expires"], 2000000000+259200)
+            self.assertTrue(vpn.status(m, 21)["pending"])
+            self.assertFalse(m.has_active_sub(21))
+            self.assertTrue(m.is_trial_available(21))
+            self.assertFalse(vpn.claim_free(m, 77))
+            self.assertEqual(m.db.execute("SELECT count(*) FROM charges").fetchone()[0], 0)
+        with patch.object(vpn.time, "time", return_value=2000300000):
+            m.migrate_db()
+            self.assertFalse(vpn.status(m, 21)["active"])
+            self.assertFalse(vpn.claim_free(m, 21))
+
+    def test_free_then_paid(self):
+        self.assertTrue(vpn.claim_free(m, 21))
+        end = vpn.access(m, 21)["expires"]
+        self.assertTrue(vpn.checkout(m, 21, pay("vpn_trial", 19)))
+        self.assertEqual(vpn.record(m, 21, pay("vpn_trial", 19)), "paid")
+        self.assertEqual(vpn.access(m, 21)["expires"], end+7*86400)
+        self.assertFalse(vpn.available(m, 21, "premium_trial"))
+        self.assertFalse(vpn.claim_free(m, 21))
+
+    def test_paid_first(self):
+        vpn.record(m, 21, pay())
+        self.assertFalse(vpn.claim_free(m, 21))
+        self.assertFalse(vpn.status(m, 21)["free_available"])
