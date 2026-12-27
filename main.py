@@ -1,4 +1,5 @@
 import asyncio
+import vpn
 import html
 import os
 import re
@@ -121,6 +122,7 @@ db.commit()
 def migrate_db():
     with db:
         db.execute("BEGIN IMMEDIATE")
+        vpn.migrate(db)
         for table, columns in {
             "connections": {
                 "log_own": "INTEGER DEFAULT 0",
@@ -1874,9 +1876,9 @@ async def show_sub_menu(bot: Bot, chat_id: int, uid: int, cb=None):
     else:
         active = has_active_sub(uid)
         lines.append(
-            "💎 Подписка до " + get_sub(uid)["expires_at"].replace("T", " ")
+            "💎 Standard до " + get_sub(uid)["expires_at"].replace("T", " ")
             if active
-            else "💎 Подписка не активна"
+            else "💎 Standard не активен"
         )
         lines.append(
             "Одноразовые медиа · разовая оплата без автопродления. Срок добавляется к остатку."
@@ -1896,6 +1898,9 @@ async def show_sub_menu(bot: Bot, chat_id: int, uid: int, cb=None):
                     )
                 ]
             )
+    if vpn.ENABLED:
+        lines.append("\nVPN и Premium доступны отдельно через /vpn.")
+        kb.insert(0, nav("🌐 VPN и Premium", "vpn_menu"))
     kb.append(nav("🎟 Промокод", "promo_help"))
     kb.extend(app_rows())
     kb.append([support_button()])
@@ -1907,6 +1912,61 @@ async def show_sub_menu(bot: Bot, chat_id: int, uid: int, cb=None):
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=kb),
     )
+
+
+def vpn_menu(uid):
+    info = vpn.status(sys.modules[__name__], uid)
+    if not info:
+        return "VPN временно недоступен.", None
+    lines = ["🌐 <b>Ultra Modex VPN · Польша</b>", "До 3 устройств · без автопродления"]
+    rows = []
+    if info["active"] or info["admin"]:
+        lines.append("Админ-доступ" if info["admin"] else
+                     "VPN до " + datetime.fromtimestamp(info["expires"]).strftime("%d.%m.%Y %H:%M"))
+        if info["pending"]:
+            lines.append("Готовим доступ. Сообщим, когда он будет готов.")
+        rows.append(nav("🔑 Получить ссылку VPN", "vpn_link"))
+    if info["offers"]:
+        lines.extend(["", "Premium добавляет дни к VPN и Standard отдельно.",
+                      "7 дней — один раз на выбор для VPN или Premium."])
+        for product, label in vpn.PRODUCTS.items():
+            for offer in info["offers"]:
+                if offer["product"] == product:
+                    rows.append(nav(f"{label} · {offer['days']} дн. · {offer['price']} ⭐",
+                                    "order:"+offer["id"]))
+    rows.append(nav("‹ Standard", "sub_menu"))
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(Command("vpn"))
+async def cmd_vpn(msg: Message):
+    if msg.chat.type == "private":
+        text, kb = vpn_menu(msg.from_user.id)
+        await msg.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+@dp.callback_query(F.data.in_({"vpn_menu", "vpn_link"}) | F.data.startswith("order:"))
+async def vpn_callback(cb: CallbackQuery, bot: Bot):
+    uid = cb.from_user.id
+    core = sys.modules[__name__]
+    if not cb.message or cb.message.chat.id != uid or not vpn.ENABLED:
+        return await cb.answer("Открой /vpn в личном чате с ботом.")
+    await cb.answer()
+    if cb.data == "vpn_link":
+        try:
+            item = await vpn.details(core, uid)
+        except Exception:
+            return await bot.send_message(uid, "Ссылка пока недоступна. Проверь /vpn через минуту или напиши /paysupport.")
+        return await bot.send_message(uid, "Личная ссылка для Happ или INCY. Не передавай её другим.\n<code>" +
+            html.escape(item["link"]) + "</code>", parse_mode="HTML", protect_content=True,
+            disable_web_page_preview=True)
+    plan = cb.data.removeprefix("order:")
+    if vpn.available(core, uid, plan):
+        await bot.send_invoice(chat_id=uid, **vpn.invoice(core, uid, plan))
+        mark_funnel(uid, "invoice")
+        return
+    text, kb = vpn_menu(uid)
+    await panel(cb, text, kb, back=None)
 
 
 @dp.message(Command("subscribe"))
@@ -2008,6 +2068,10 @@ def reserve_checkout(uid, query_id, trial):
 @dp.pre_checkout_query()
 async def pre_checkout(q: PreCheckoutQuery, bot: Bot):
     uid = q.from_user.id
+    if q.invoice_payload.startswith(("vpn_", "premium_")):
+        valid = vpn.checkout(sys.modules[__name__], uid, q)
+        return await bot.answer_pre_checkout_query(q.id, ok=valid,
+            error_message=None if valid else "Тариф недоступен. Обнови /vpn.")
     if q.invoice_payload.startswith("gift:"):
         valid = bool(gift_plan(q, uid))
         return await bot.answer_pre_checkout_query(q.id, ok=valid,
@@ -2036,6 +2100,19 @@ async def pre_checkout(q: PreCheckoutQuery, bot: Bot):
 async def on_payment(msg: Message, bot: Bot):
     sp: SuccessfulPayment = msg.successful_payment
     uid = msg.from_user.id
+    if sp.invoice_payload.startswith(("vpn_", "premium_")):
+        result = vpn.record(sys.modules[__name__], uid, sp)
+        if result == "duplicate":
+            return
+        if result == "refund":
+            try:
+                await bot.refund_star_payment(user_id=uid, telegram_payment_charge_id=sp.telegram_payment_charge_id)
+                return await msg.answer("Пробный VPN уже использован. Платёж возвращён.")
+            except TelegramAPIError:
+                return await msg.answer("Для возврата повторной оплаты напиши /paysupport.")
+        if result != "paid":
+            return await msg.answer("Не удалось сверить платёж. Напиши /paysupport.")
+        return await msg.answer("✅ Платёж получен. Готовим VPN. Статус и ссылка — /vpn.")
     if sp.invoice_payload.startswith("gift:"):
         return await deliver_gift(msg, bot, sp)
     plan = payment_plan(sp, uid)
@@ -2674,6 +2751,7 @@ async def main():
     bot = Bot(BOT_TOKEN)
     async with bot:
         runner = await start_server(bot, sys.modules[__name__], PORT)
+        vpn_worker = asyncio.create_task(vpn.worker(sys.modules[__name__], bot))
         worker = asyncio.create_task(maintenance(bot))
         try:
             await set_commands(bot)
@@ -2685,7 +2763,8 @@ async def main():
             )
         finally:
             worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
+            vpn_worker.cancel()
+            await asyncio.gather(worker, vpn_worker, return_exceptions=True)
             await runner.cleanup()
             db.close()
 
