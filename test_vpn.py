@@ -121,3 +121,57 @@ class VPN(unittest.IsolatedAsyncioTestCase):
         vpn.record(m, 21, pay())
         self.assertFalse(vpn.claim_free(m, 21))
         self.assertFalse(vpn.status(m, 21)["free_available"])
+
+    def test_metrics_and_conversion(self):
+        vpn.claim_free(m, 21)
+        vpn.record(m, 21, pay())
+        vpn.record(m, 21, pay("premium_month", 139, "second"))
+        m.track_first_start(22, "/start " + m.invite_payload(21))
+        m.upsert_conn("new", 22, 22, True)
+        m.upsert_conn("new", 22, 22, True)
+        m.migrate_db()
+        report = vpn.statistics(m)
+        for part in ("72 часа — 1", "1 (100.0%)", "друзей — 2", "238 ⭐"):
+            self.assertIn(part, report)
+
+    async def test_admin_only(self):
+        msg = SimpleNamespace(chat=SimpleNamespace(type="private"),
+                              from_user=SimpleNamespace(id=21), answer=AsyncMock())
+        await m.cmd_vpnstats(msg)
+        msg.from_user.id = 77
+        msg.chat.type = "group"
+        await m.cmd_vpnstats(msg)
+        msg.answer.assert_not_awaited()
+        msg.chat.type = "private"
+        await m.cmd_vpnstats(msg)
+        msg.answer.assert_awaited_once()
+
+    async def test_notice_stages(self):
+        bot = SimpleNamespace(send_message=AsyncMock())
+        vpn.claim_free(m, 21)
+        end = vpn.access(m, 21)["expires"]
+        for left, count in [(86401,0),(86400,1),(10800,2),(0,3)]:
+            with patch.object(vpn.time, "time", return_value=end-left):
+                await vpn.send_notices(m, bot)
+                m.migrate_db()
+                await vpn.send_notices(m, bot)
+                self.assertEqual(bot.send_message.await_count, count)
+        keys = bot.send_message.call_args.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual([row[0].callback_data for row in keys], ["vpn_menu","invite"])
+
+    async def test_notice_retry_and_renew(self):
+        bot = SimpleNamespace(send_message=AsyncMock(side_effect=[TimeoutError(),None,None]))
+        vpn.claim_free(m, 21)
+        end = vpn.access(m, 21)["expires"]
+        for left in [9000,8999,8400]:
+            with patch.object(vpn.time, "time", return_value=end-left):
+                await vpn.send_notices(m, bot)
+        self.assertEqual(bot.send_message.await_count, 2)
+        with patch.object(vpn.time, "time", return_value=end-100):
+            vpn.record(m, 21, pay())
+        with patch.object(vpn.time, "time", return_value=end):
+            await vpn.send_notices(m, bot)
+            self.assertEqual(bot.send_message.await_count, 2)
+        with patch.object(vpn.time, "time", return_value=vpn.access(m,21)["expires"]-900):
+            await vpn.send_notices(m, bot)
+            self.assertEqual(bot.send_message.await_count, 3)
