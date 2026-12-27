@@ -1323,9 +1323,19 @@ async def cmd_invite(msg: Message, bot: Bot):
         await show_invites(bot, msg.from_user.id)
 
 
+async def acknowledge_navigation(cb: CallbackQuery):
+    """An expired Telegram acknowledgement must not block read-only navigation."""
+    try:
+        await cb.answer()
+    except TelegramBadRequest as exc:
+        reason = exc.message.lower()
+        if "query is too old" not in reason and "query id is invalid" not in reason:
+            raise
+
+
 @dp.callback_query(F.data == "invite")
 async def cb_invite(cb: CallbackQuery, bot: Bot):
-    await cb.answer()
+    await acknowledge_navigation(cb)
     if cb.message and cb.message.chat.type == "private":
         await show_invites(bot, cb.from_user.id, cb)
 
@@ -1960,6 +1970,10 @@ async def vpn_callback(cb: CallbackQuery, bot: Bot):
     if cb.data == "vpn_free":
         granted = vpn.claim_free(core, uid)
         await cb.answer("VPN на 3 дня активирован!" if granted else "Бесплатный период уже недоступен.")
+        text, kb = vpn_menu(uid)
+        return await panel(cb, text, kb, back=None)
+    if cb.data == "vpn_menu":
+        await acknowledge_navigation(cb)
         text, kb = vpn_menu(uid)
         return await panel(cb, text, kb, back=None)
     await cb.answer()
@@ -2647,6 +2661,7 @@ async def set_commands(bot: Bot):
         admin_cmds = public_cmds + [
             BotCommand(command="funnel", description="Воронка от запуска до оплаты"),
             BotCommand(command="traffic", description="Источники новых пользователей"),
+            BotCommand(command="vpnstats", description="VPN и Premium · статистика"),
             BotCommand(command="stats", description="Статистика (админ)"),
             BotCommand(command="users", description="Пользователи (админ)"),
             BotCommand(command="grant", description="Выдать подписку (админ)"),
