@@ -1,6 +1,7 @@
 """HTTP routes share the bot's event loop. Never expose the data directory."""
 
 import asyncio
+import vpn
 import hashlib
 import hmac
 import json
@@ -137,7 +138,10 @@ def create_app(bot, core):
                 "SELECT count(*),count(*) FILTER(WHERE enabled=1) FROM connections WHERE owner_id=?",
                 (uid,),
             ).fetchone()
-            if uid != core.ADMIN_ID and not conn[0] and not core.get_sub(uid):
+            vpn_route = request.path in ("/api/vpn", "/api/vpn_link", "/api/vpn_invoice")
+            if uid != core.ADMIN_ID and not conn[0] and not core.get_sub(uid) and not (
+                vpn_route and vpn.enabled_for(core, uid)
+            ):
                 raise web.HTTPForbidden(
                     text="Подключите бота через «Автоматизацию чатов» или оформите подписку в /subscribe."
                 )
@@ -168,6 +172,25 @@ def create_app(bot, core):
 
     async def demo_video(request):
         return web.FileResponse(Path(__file__).with_name("welcome.mp4"))
+
+    async def vpn_info(request):
+        return web.json_response(vpn.status(core, request[uid_key]))
+
+    async def vpn_link(request):
+        try:
+            info = await vpn.details(core, request[uid_key])
+        except Exception:
+            raise web.HTTPConflict(text="Доступ пока не готов. Проверьте /vpn через минуту.") from None
+        return web.json_response(info)
+
+    async def vpn_invoice(request):
+        uid = request[uid_key]
+        plan = await field(request, "plan")
+        if not isinstance(plan, str) or not vpn.available(core, uid, plan):
+            raise web.HTTPConflict(text="Обновите список тарифов.")
+        link = await bot.create_invoice_link(**vpn.invoice(core, uid, plan))
+        core.mark_funnel(uid, "invoice")
+        return web.json_response({"invoice_link": link})
 
     async def me(request):
         uid = request[uid_key]
@@ -432,6 +455,9 @@ def create_app(bot, core):
             web.get("/", landing),
             web.get("/welcome.mp4", demo_video),
             web.get("/app", page),
+            web.get("/api/vpn", vpn_info),
+            web.post("/api/vpn_link", vpn_link),
+            web.post("/api/vpn_invoice", vpn_invoice),
             web.get("/api/me", me),
             web.post("/api/game/start", game_start),
             web.post("/api/game/action", game_action),
