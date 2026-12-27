@@ -1,0 +1,78 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch, AsyncMock
+
+from test_growth import Growth as _Base, m
+import vpn
+
+setup = _Base.setUp
+del _Base
+
+
+def pay(plan="vpn_month", price=99, charge="p"):
+    return SimpleNamespace(invoice_payload=plan+":21", total_amount=price, currency="XTR",
+                           telegram_payment_charge_id=charge, id=charge)
+
+
+class VPN(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        setup(self)
+        self.enterContext(patch.object(vpn, "ENABLED", True))
+        m.track_first_start(21, "/start")
+
+    def test_prices(self):
+        for kind, prices in vpn.PRICES.items():
+            for term, price in prices.items():
+                plan = kind+"_"+term
+                self.assertEqual(vpn.invoice(m, 21, plan)["prices"][0].amount, price)
+                self.assertEqual(vpn.verify(pay(plan, price), 21), plan)
+                self.assertIsNone(vpn.verify(pay(plan, price), 22))
+                self.assertIsNone(vpn.verify(pay(plan, price+1), 21))
+        self.assertFalse(vpn.available(m, 77, "vpn_month"))
+        self.assertEqual(len(m.vpn_menu(21)[1].inline_keyboard), 9)
+
+    def test_terms(self):
+        self.assertEqual(vpn.record(m, 21, pay()), "paid")
+        first = vpn.access(m, 21)["expires"]
+        self.assertFalse(m.has_active_sub(21))
+        self.assertEqual(vpn.record(m, 21, pay()), "duplicate")
+        self.assertEqual(vpn.record(m, 21, pay("premium_month", 139, "b")), "paid")
+        self.assertTrue(m.has_active_sub(21))
+        self.assertEqual(vpn.access(m, 21)["expires"], first+30*86400)
+
+    def test_trial(self):
+        self.assertTrue(vpn.checkout(m, 21, pay("vpn_trial", 19)))
+        self.assertFalse(vpn.checkout(m, 21, pay("premium_trial", 25, "b")))
+        vpn.record(m, 21, pay("vpn_trial", 19))
+        self.assertEqual(vpn.record(m, 21, pay("premium_trial", 25, "b")), "refund")
+        self.assertTrue(m.is_trial_available(21))
+        self.assertFalse(vpn.available(m, 21, "premium_trial"))
+
+    async def test_timeout_retry(self):
+        vpn.record(m, 21, pay())
+        end = vpn.access(m, 21)["expires"]
+        data = dict(subscription_url="https://example.org/a", expires_at=end, device_limit=3)
+        with patch.object(vpn, "request", AsyncMock(side_effect=[None, TimeoutError(), data, {}, data])) as req:
+            self.assertFalse(await vpn.sync(m, 21))
+            self.assertTrue(vpn.status(m, 21)["pending"])
+            with m.db:
+                m.db.execute("UPDATE vpn_access SET retry=0")
+            self.assertTrue(await vpn.sync(m, 21))
+            self.assertEqual(req.await_args_list[3].args[-1], dict(expires_at=end, device_limit=3))
+            self.assertFalse(vpn.status(m, 21)["pending"])
+            self.assertFalse(await vpn.sync(m, 21))
+
+    async def test_private_api(self):
+        import server
+        from aiohttp.test_utils import TestClient, TestServer
+        bot = AsyncMock()
+        bot.create_invoice_link.return_value = "https://t.me/test"
+        with patch.object(server, "verify", return_value=21) as verify:
+            async with TestClient(TestServer(server.create_app(bot, m))) as http:
+                self.assertEqual((await http.get("/api/vpn")).status, 200)
+                self.assertEqual((await http.get("/api/me")).status, 403)
+                res = await http.post("/api/vpn_invoice", json={"plan":"vpn_month"})
+                self.assertEqual(res.status, 200)
+                self.assertEqual(bot.create_invoice_link.await_args.kwargs["payload"], "vpn_month:21")
+                verify.return_value = 22
+                self.assertEqual((await http.post("/api/vpn_link", json={})).status, 403)

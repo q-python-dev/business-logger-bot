@@ -381,6 +381,12 @@
       #badges p {font-size:13px;margin:7px 0}
       #badges .won {color:var(--accent)}
       #giftBox small,#feedbackBox small {display:block;margin:6px 0}
+      #vpnView {background:linear-gradient(140deg,#152452,#29194b);padding:18px}
+      #vpnView button,#vpnKey {margin-top:10px}
+      #vpnView small {display:block;margin:10px 0;line-height:1.45}
+      #vpnView .actions button[aria-pressed=true],#vpnGet,#vpnCopy {background:linear-gradient(120deg,#375adb,#7946db);color:white}
+      #vpnPrices button {display:flex;justify-content:space-between}
+      #vpnBadge {color:#70e7c2}
     </style>
   </head>
   <body>
@@ -401,6 +407,27 @@
         <button id="close">Закрыть</button>
       </header>
       <div id="notice" role="status">Загружаем данные…</div>
+      <section id="vpnView" hidden>
+        <div class="row"><small>POLAND · 01</small><b id="vpnBadge"></b></div>
+        <h2>🌐 Ultra Modex VPN</h2>
+        <small id="vpnEnd"></small>
+        <button id="vpnGet" hidden>Получить ссылку подключения</button>
+        <div id="vpnData" hidden>
+          <small id="vpnUsage"></small>
+          <input readonly id="vpnKey" aria-label="Личная ссылка VPN"/>
+          <button id="vpnCopy">Скопировать ссылку</button>
+          <small>В Happ или INCY добавьте подписку из буфера обмена. Не передавайте ссылку другим.</small>
+        </div>
+        <div id="vpnStore">
+          <div class="actions">
+            <button id="vpnOnly">VPN</button><button id="vpnBoth">Premium</button>
+          </div>
+          <small id="vpnDescription"></small>
+          <div id="vpnPrices"></div>
+          <small>Разовая оплата. Пробные 7 дней доступны один раз на выбор для VPN или Premium.</small>
+        </div>
+        <button id="vpnRefresh">↻ Проверить статус</button>
+      </section>
       <section id="demo" hidden>
         <small>Демо · вымышленный чат</small>
         <h2>Что увидит бот?</h2>
@@ -420,6 +447,7 @@
       <div id="content" hidden>
         <nav id="switcher" aria-label="Разделы">
           <button data-icon="◈" id="homeTab" aria-pressed="true">Обзор</button>
+          <button data-icon="◎" id="vpnTab" hidden aria-pressed="false">VPN</button>
           <button data-icon="▥" id="activityTab" aria-pressed="false">Журнал</button>
           <button data-icon="↗" id="growthTab" aria-pressed="false">Друзья</button>
           <button data-icon="⚙" id="settingsTab" aria-pressed="false">Настройки</button>
@@ -475,7 +503,7 @@
         </section>
         <div id="overview">
         <section id="hero">
-          <div class="row"><small>Моя подписка</small><b id="badge"></b></div>
+          <div class="row"><small>Standard · журнал</small><b id="badge"></b></div>
           <h1 id="plan"></h1>
           <small id="expiry"></small>
           <div class="track"><div id="bar"></div></div>
@@ -804,6 +832,7 @@
           signal: AbortSignal.timeout(15000),
         });
         if (!response.ok) {
+          if (path.startsWith("vpn") && response.status===403) throw Error("Сначала отправьте /start боту.");
           if ([401, 403].includes(response.status)) {
             el("content").hidden = true;
             el("demo").hidden = response.status !== 403;
@@ -839,7 +868,7 @@
       }
       let insight, period = 7;
       function selectTab(tab) {
-        for (const [view, id] of Object.entries({overview:"home",growth:"growth",activity:"activity",settings:"settings"})){
+        for (const [view, id] of Object.entries({overview:"home",vpnView:"vpn",growth:"growth",activity:"activity",settings:"settings"})){
           el(view).hidden = tab !== view;
           el(id+"Tab").setAttribute("aria-pressed",tab===view);
         }
@@ -1078,13 +1107,74 @@
             "После подтверждения оплаты ссылка придёт в бот. Проверить — /gifts. Не оплачивай повторно.";
         }catch(e){info.textContent=e.message}
       });
+      let vpnState, product="vpn";
+      function showProduct(name) {
+        product=name;
+        el("vpnOnly").setAttribute("aria-pressed",name==="vpn");
+        el("vpnBoth").setAttribute("aria-pressed",name==="premium");
+        el("vpnDescription").textContent=name==="vpn"?"Только VPN · до 3 устройств":"VPN + Standard · дни добавятся к каждому сроку отдельно";
+        el("vpnPrices").replaceChildren();
+        for(const p of vpnState.offers.filter(o=>o.product===name)){
+          const b=document.createElement("button"),price=document.createElement("b");
+          price.textContent=p.price+" ⭐";
+          b.append(p.days+" дн.",price);
+          b.onclick=()=>run(async()=>{
+            const old=vpnState.expires;
+            const {invoice_link}=await api("vpn_invoice",{plan:p.id});
+            const result=await new Promise(resolve=>tg.openInvoice(invoice_link,resolve));
+            if(result==="cancelled"||result==="failed") return notice("Оплата не завершена.");
+            for(const ms of [500,1500,3000,5000]){
+              await new Promise(resolve=>setTimeout(resolve,ms));
+              await vpnLoad();
+              if(vpnState.expires>old){
+                if(name==="premium") await refresh();
+                return notice("Платёж принят. Бот сообщит о готовности VPN.");
+              }
+            }
+            notice("Проверяем платёж. Не оплачивайте повторно. Проверьте /vpn.");
+          });
+          el("vpnPrices").append(b);
+        }
+      }
+      async function vpnLoad(){
+        vpnState=await api("vpn");
+        const v=vpnState;
+        el("vpnKey").value="";
+        el("vpnData").hidden=true;
+        el("vpnTab").hidden=!v;
+        el("switcher").style.gridTemplateColumns=v?"repeat(5,1fr)":"";
+        if(!v){el("vpnView").hidden=true;return}
+        el("vpnBadge").textContent=v.pending?"Настраиваем":v.admin?"Админ":v.active?"Активен":"Не активен";
+        el("vpnEnd").textContent=(v.admin?"Админ-доступ":v.expires?(v.active?"До ":"Истёк ")+new Date(v.expires*1000).toLocaleString("ru-RU"):"Без подключения чатов")+" · до 3 устройств";
+        el("vpnGet").hidden=!v.admin&&(!v.active||v.pending);
+        el("vpnStore").hidden=v.admin;
+        showProduct(product);
+      }
+      el("vpnTab").onclick=()=>run(async()=>{selectTab("vpnView");await vpnLoad()});
+      el("vpnRefresh").onclick=()=>run(vpnLoad);
+      el("vpnOnly").onclick=()=>showProduct("vpn");
+      el("vpnBoth").onclick=()=>showProduct("premium");
+      el("vpnGet").onclick=()=>run(async()=>{
+        const d=await api("vpn_link",{});
+        el("vpnUsage").textContent="Устройств "+(d.devices??"—")+" / 3 · Трафик "+(d.gb??"—")+" ГБ";
+        el("vpnKey").value=d.link;
+        el("vpnData").hidden=false;
+      });
+      el("vpnCopy").onclick=async()=>{
+        const input=el("vpnKey");
+        try{await navigator.clipboard.writeText(input.value);notice("Ссылка скопирована")}
+        catch{input.focus();input.select();notice("Скопируйте выделенную ссылку")}
+      };
       async function refresh() {
+        try{await vpnLoad()}catch{el("vpnTab").hidden=true}
+        if(vpnState&&el("content").hidden) el("vpnView").hidden=false;
         const s = (state = await api("me"));
         if(s.extras)renderExtras(s.extras);
         const admin = s.plan === "admin";
         el("demo").hidden = true;
         el("growthTab").textContent = admin ? "Трафик" : "Друзья";
         el("promoShortcut").hidden=el("promoBox").hidden=admin;
+        if(el("vpnTab").getAttribute("aria-pressed")!=="true") el("vpnView").hidden=true;
         el("content").hidden = false;
         el("badge").textContent = s.active ? "● Активна" : "Не активна";
         el("badge").classList.toggle("active", s.active);
