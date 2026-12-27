@@ -2154,6 +2154,87 @@ async def on_connection(conn: BusinessConnection, bot: Bot):
         print("conn notify error:", e)
 
 
+# One private, short-lived diagnostic per owner. No message content or file IDs.
+_reply_checks: dict[int, str] = {}
+
+
+@dp.message(Command("replycheck"))
+async def replycheck(msg: Message):
+    owner = msg.from_user.id
+    if owner in _reply_checks:
+        result = _reply_checks[owner] or "Исходящее событие пока не получено. Проверь подключение и доступ к этому чату."
+        await msg.answer("Диагностика · " + result)
+        return
+    _reply_checks[owner] = ""
+    asyncio.get_running_loop().call_later(180, _reply_checks.pop, owner, None)
+    await msg.answer(
+        "Диагностика включена на 3 минуты. Ответь на тестовое вложение в подключённом чате "
+        "и повтори /replycheck. Покажу результат последнего исходящего события."
+    )
+
+
+async def handle_owner_reply(msg: Message, bot: Bot, owner: int, target: int) -> str:
+    r = msg.reply_to_message
+    if r.chat.id != msg.chat.id:
+        return "Ответ относится к другому чату."
+    key = (owner, msg.chat.id, r.message_id)
+    rec = get_msg(*key)
+    if r.has_protected_content or (rec and rec["file_path"] == PROTECTED_SENTINEL):
+        return "Вложение защищено от сохранения."
+    if had_file(rec):
+        return "В журнале уже есть путь к файлу. Повторная отправка пропущена."
+    if rec is None and (not r.date or not 0 <= time.time() - r.date.timestamp() < 7200):
+        return "Нет записи и подходящей даты исходного сообщения (до двух часов)."
+
+    kind, file_id, ext = detect_media(r)
+    known_kind = kind or (rec["media_type"] if rec else None)
+    if not known_kind:
+        if r.content_type == "unknown" and not r.caption:
+            notice = "В ответе нет содержимого исходного сообщения. Сохранить файл невозможно."
+            if not has_active_sub(owner):
+                notice += "\nПодписка не активна. Покупка не восстановит этот файл."
+            await bot.send_message(target, notice)
+            return "Пустое исходное сообщение."
+        return "В ответе нет поддерживаемого медиа."
+
+    missing = "Telegram не передал файл в ответе. Сохранить его сейчас невозможно."
+    if not has_active_sub(owner):
+        notice = "🔒 Для сохранения медиа нужна подписка."
+        if not file_id:
+            notice = missing + "\nПодписка не восстановит этот файл."
+        await bot.send_message(target, notice, reply_markup=sub_lock_inline(owner))
+        return "Нет подписки. " + (missing if not file_id else "Отправлено меню тарифов.")
+    if not file_id:
+        await bot.send_message(target, missing)
+        return missing
+    if key in PROCESSING_VIEW:
+        return "Вложение уже обрабатывается."
+
+    PROCESSING_VIEW.add(key)
+    try:
+        path = os.path.join(MEDIA_DIR, f"{owner}_{msg.chat.id}_{r.message_id}_{kind}{ext}")
+        saved = await download_atomic(bot, file_id, path)
+        if not saved:
+            error = f"Не удалось скачать вложение ({media_type_ru(kind)}). Файл может быть недоступен."
+            await bot.send_message(target, error)
+            return error
+        uid, name = who_label(r)
+        caption = r.caption or r.text or ""
+        header = f"👁 <i>одноразовое сообщение</i> · {user_link(uid, name)}"
+        body = f"<blockquote>{esc(caption)}</blockquote>" if caption else ""
+        try:
+            await send_log(bot, target, header, body, saved, kind)
+        except (TelegramAPIError, OSError, TimeoutError) as exc:
+            print("reply delivery failed", kind, type(exc).__name__)
+            Path(saved).unlink(missing_ok=True)
+            await bot.send_message(target, "Не удалось доставить вложение. Попробуй ответить на него ещё раз.")
+            return f"Ошибка отправки ({kind}, {type(exc).__name__})."
+        save_msg(*key, uid, name, r.date.isoformat(), caption, kind, saved)
+        return f"Вложение доставлено ({media_type_ru(kind)})."
+    finally:
+        PROCESSING_VIEW.discard(key)
+
+
 @dp.business_message()
 async def on_business_message(msg: Message, bot: Bot):
     conn = await ensure_conn(bot, msg.business_connection_id)
@@ -2166,83 +2247,20 @@ async def on_business_message(msg: Message, bot: Bot):
     uid, uname = who_label(msg)
     text = msg.text or msg.caption or ""
 
-    # 1) Reply от владельца на сообщение с медиа — обрабатываем как view-once
+    if uid == owner_id and owner_id in _reply_checks:
+        _reply_checks[owner_id] = (
+            "Ответ получен, идёт обработка." if msg.reply_to_message
+            else "Исходящее сообщение получено без reply_to_message."
+        )
+
     if msg.reply_to_message and uid == owner_id:
-        r = msg.reply_to_message
-        mtype_r, file_id_r, ext_r = detect_media(r)
-
-        if mtype_r and file_id_r and not r.has_protected_content:
-            r_uid, r_uname = who_label(r)
-            rec = get_msg(owner_id, msg.chat.id, r.message_id)
-
-            if rec is None:
-                # Записи нет — вероятно view-once, для которого Telegram не прислал
-                # business_message. Пробуем, только если исходное сообщение свежее
-                # (за последние 2 часа), чтобы не пересылать старые обычные медиа.
-                is_recent = False
-                if r.date:
-                    try:
-                        is_recent = 0 <= time.time() - r.date.timestamp() < 7200
-                    except Exception:
-                        is_recent = False
-                pending = is_recent
-            else:
-                protected = str(rec["file_path"] or "") == PROTECTED_SENTINEL
-                pending = not protected and rec["file_path"] in (None, "")
-
-            if pending:
-                if not has_active_sub(owner_id):
-                    await bot.send_message(
-                        user_chat_id,
-                        f"🔒 {user_link(r_uid, r_uname)} отправил(а) одноразовое "
-                        f"<b>{media_type_ru(mtype_r)}</b>.\n\n"
-                        f"Просмотр и сохранение доступны только с подпиской.",
-                        parse_mode="HTML",
-                        reply_markup=sub_lock_inline(owner_id),
-                    )
-                else:
-                    key = (owner_id, msg.chat.id, r.message_id)
-                    if key not in PROCESSING_VIEW:
-                        PROCESSING_VIEW.add(key)
-                        try:
-                            filename = f"{owner_id}_{msg.chat.id}_{r.message_id}_{mtype_r}{ext_r}"
-                            path = os.path.join(MEDIA_DIR, filename)
-                            fpath = await download_atomic(bot, file_id_r, path)
-                            r_text = r.text or r.caption or ""
-
-                            if fpath:
-                                save_msg(
-                                    owner_id,
-                                    msg.chat.id,
-                                    r.message_id,
-                                    r_uid,
-                                    r_uname,
-                                    r.date.isoformat() if r.date else "",
-                                    r_text,
-                                    mtype_r,
-                                    fpath,
-                                )
-                                header = (
-                                    f"👁 <i>одноразовое сообщение</i> · "
-                                    f"{user_link(r_uid, r_uname)}"
-                                )
-                                body = (
-                                    f"<blockquote>{esc(r_text)}</blockquote>"
-                                    if r_text
-                                    else ""
-                                )
-                                await send_log(
-                                    bot, user_chat_id, header, body, fpath, mtype_r
-                                )
-                            else:
-                                await bot.send_message(
-                                    user_chat_id,
-                                    f"⚠️ Не удалось скачать {mtype_r} из reply #{r.message_id} "
-                                    f"(возможно, уже открыто).",
-                                    parse_mode="HTML",
-                                )
-                        finally:
-                            PROCESSING_VIEW.discard(key)
+        try:
+            result = await handle_owner_reply(msg, bot, owner_id, user_chat_id)
+        except (TelegramAPIError, OSError, TimeoutError, sqlite3.Error) as exc:
+            result = f"Ошибка обработки ответа ({type(exc).__name__})."
+            print("reply processing failed", type(exc).__name__)
+        if owner_id in _reply_checks:
+            _reply_checks[owner_id] = result
 
         rmtype, rfpath = await download_message_media(bot, msg, owner_id)
         save_msg(

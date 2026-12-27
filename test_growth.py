@@ -542,3 +542,58 @@ class Growth(unittest.IsolatedAsyncioTestCase):
         m.migrate_db()
         m.migrate_db()
         self.assertEqual(m.game_status(801)["discount"],20)
+
+    def voice_reply(self, **fields):
+        m.upsert_conn("A", 801, 801, True)
+        base = dict(chat=dict(id=90, type="private"), date=int(m.time.time()))
+        def sender(uid):
+            return dict(id=uid, first_name="Test", is_bot=False)
+        original = dict(base, message_id=1, **{"from": sender(2)}, **fields)
+        return m.Message.model_validate(dict(
+            base, message_id=2, business_connection_id="A", text="ok",
+            reply_to_message=original, **{"from": sender(801)}
+        ))
+
+    async def test_reply_missing_voice_without_subscription(self):
+        bot = AsyncMock()
+        msg = self.voice_reply()
+        m.save_msg(801, 90, 1, 2, "Bob", "", "", "voice", None)
+        await m.on_business_message(msg, bot)
+        bot.send_message.assert_awaited_once()
+        self.assertIn("Подписка", bot.send_message.call_args.args[1])
+        self.assertTrue(bot.send_message.call_args.kwargs["reply_markup"])
+        bot.download.assert_not_awaited()
+
+    async def test_voice_retry_and_diagnostics(self):
+        bot = AsyncMock()
+        msg = self.voice_reply(voice=dict(file_id="v", file_unique_id="u", duration=3))
+        await m.on_business_message(msg, bot)
+        bot.download.assert_not_awaited()
+        self.assertIn("подписка", bot.send_message.call_args.args[1])
+        m.activate_sub(801, "manual", 1)
+        async def download(file_id, destination):
+            m.Path(destination).write_bytes(b"test")
+        bot.download.side_effect = download
+        bot.send_voice.side_effect = [TimeoutError(), None]
+        command = SimpleNamespace(from_user=msg.from_user, answer=AsyncMock())
+        with tempfile.TemporaryDirectory() as folder, patch.object(m, "MEDIA_DIR", folder), patch.object(m, "_reply_checks", {}):
+            await m.replycheck(command)
+            await m.on_business_message(msg, bot)
+            self.assertIsNone(m.get_msg(801, 90, 1))
+            self.assertFalse(os.listdir(folder))
+            await m.replycheck(command)
+            self.assertIn("TimeoutError", command.answer.call_args.args[0])
+            await m.on_business_message(msg, bot)
+            self.assertTrue(os.path.isfile(m.get_msg(801, 90, 1)["file_path"]))
+            await m.on_business_message(msg, bot)
+            self.assertEqual(bot.send_voice.await_count, 2)
+            self.assertFalse(m.PROCESSING_VIEW)
+
+    async def test_empty_reply_and_regular_text(self):
+        bot = AsyncMock()
+        await m.on_business_message(self.voice_reply(text="test"), bot)
+        bot.send_message.assert_not_awaited()
+        await m.on_business_message(self.voice_reply(), bot)
+        bot.send_message.assert_awaited_once()
+        self.assertIn("Подписка не активна", bot.send_message.call_args.args[1])
+        bot.download.assert_not_awaited()
