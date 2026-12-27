@@ -175,3 +175,39 @@ class VPN(unittest.IsolatedAsyncioTestCase):
         with patch.object(vpn.time, "time", return_value=vpn.access(m,21)["expires"]-900):
             await vpn.send_notices(m, bot)
             self.assertEqual(bot.send_message.await_count, 3)
+
+    async def test_expired_notice_buttons(self):
+        bot = AsyncMock()
+        bot.me.return_value = SimpleNamespace(username="Ultra_Modex_bot")
+        msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=21), rich_message=None,
+                              animation=None, photo=None, video=None, document=None,
+                              reply_markup=None, edit_text=AsyncMock())
+        cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=21), data="invite",
+                             answer=AsyncMock(side_effect=m.TelegramBadRequest(
+                                 method=None, message="Bad Request: query is too old and response timeout expired or query ID is invalid")))
+        await m.cb_invite(cb, bot)
+        self.assertIn("Пригласить друзей", msg.edit_text.call_args.args[0])
+        cb.data = "vpn_menu"
+        await m.vpn_callback(cb, bot)
+        self.assertIn("Ultra Modex VPN", msg.edit_text.call_args.args[0])
+        cb.answer.side_effect = m.TelegramBadRequest(method=None, message="other bad request")
+        with self.assertRaises(m.TelegramBadRequest):
+            await m.cb_invite(cb, bot)
+
+    async def test_admin_command_list(self):
+        bot = AsyncMock()
+        await m.set_commands(bot)
+        scopes = [([cmd.command for cmd in call.args[0]], call.kwargs["scope"])
+                  for call in bot.set_my_commands.await_args_list]
+        self.assertEqual([scope.chat_id for cmds, scope in scopes if "vpnstats" in cmds], [77])
+
+    async def test_vpnstats_dispatch(self):
+        from aiogram.types import Message
+        from aiogram import Bot
+        bot = Bot("123456:fake")
+        msg = Message.model_validate(dict(message_id=1, date=1800000000, chat=dict(id=77,type="private"),
+            from_user=dict(id=77,is_bot=False,first_name="test"), text="/vpnstats"))
+        with patch.object(Message, "answer", new_callable=AsyncMock) as answer:
+            await m.dp.message.trigger(msg, bot=bot)
+            answer.assert_awaited_once()
+            self.assertIn("VPN", answer.call_args.args[0])
