@@ -20,6 +20,16 @@ class VPN(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(vpn, "ENABLED", True))
         m.track_first_start(21, "/start")
 
+    @patch("vpn.time.time", return_value=1800000000)
+    def test_referral_days(self, clock):
+        for uid in (22, 23):
+            m.track_first_start(uid, "/start " + m.invite_payload(21))
+            m.upsert_conn(str(uid), uid, uid, True)
+            m.upsert_conn(str(uid), uid, uid, True)
+            self.assertEqual(vpn.access(m, 21)["expires"], clock() + (2 if uid == 22 else 7)*86400)
+            self.assertEqual(vpn.status(m, 21)["free_available"], uid == 22)
+            self.assertEqual(vpn.claim_free(m, 21), uid == 22)
+
     def test_prices(self):
         for kind, prices in vpn.PRICES.items():
             for term, price in prices.items():

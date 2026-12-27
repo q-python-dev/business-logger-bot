@@ -21,6 +21,7 @@ log = logging.getLogger(__name__)
 
 
 def migrate(db):
+    db.execute("CREATE TABLE IF NOT EXISTS vpn_unused_trial(uid INTEGER PRIMARY KEY)")
     db.execute("""CREATE TABLE IF NOT EXISTS vpn_access(
         uid INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, expires INTEGER NOT NULL,
         synced INTEGER DEFAULT 0, retry INTEGER DEFAULT 0)""")
@@ -37,11 +38,20 @@ def enabled_for(core, uid):
         "SELECT 1 FROM acquisition WHERE owner_id=?", (uid,)).fetchone() is not None)
 
 
+def referral_bonus(core, uid):
+    # Existing access records already consumed their trial or came from a purchase.
+    if access(core, uid) is None and not paid_before(core, uid):
+        core.db.execute("INSERT OR IGNORE INTO vpn_unused_trial VALUES(?)", (uid,))
+    extend(core, uid, 2)
+
+
 def claim_free(core, uid):
-    """The first VPN entitlement doubles as the permanent redemption marker."""
     if not ENABLED or uid == core.ADMIN_ID or paid_before(core, uid):
         return False
     with core.db:
+        if core.db.execute("DELETE FROM vpn_unused_trial WHERE uid=?", (uid,)).rowcount:
+            extend(core, uid, 3)
+            return True
         return bool(core.db.execute("""
             INSERT INTO vpn_access(uid,name,expires) VALUES(?,?,?)
             ON CONFLICT(uid) DO NOTHING""",
@@ -72,7 +82,9 @@ def status(core, uid):
                 offers.append(dict(id=product+"_"+term, product=product,
                                    days=core.PLANS[term][1], price=price))
     return dict(active=active, expires=end, pending=active and row["synced"] != end,
-                free_available=row is None and not paid and uid != core.ADMIN_ID,
+                free_available=not paid and uid != core.ADMIN_ID and (
+                    row is None or core.db.execute(
+                        "SELECT 1 FROM vpn_unused_trial WHERE uid=?", (uid,)).fetchone() is not None),
                 offers=offers, admin=uid == core.ADMIN_ID)
 
 
