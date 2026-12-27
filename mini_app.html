@@ -360,6 +360,27 @@
       @keyframes fall {to{transform:translateY(600px) rotate(620deg)}}
       @media (prefers-reduced-motion:reduce) {.target span,.spark,.burst{animation:none}}
       @media (max-height:520px) {#arena .inner{padding:8px 14px}#field{height:56dvh;margin:5px 0}#arena .hud{margin:0}}
+      body[data-skin="black"] {--bg:#000;--panel:#101010;--tone:#262626;--glow:#111;--accent:#eee}
+      body[data-skin="ice"] {--bg:#051321;--panel:#10263b;--tone:#14567b;--glow:#123958;--accent:#8be8ff}
+      body[data-skin="sakura"] {--bg:#190e1c;--panel:#301d30;--tone:#85365c;--glow:#51213e;--accent:#ffb5d6}
+      body[data-skin="crimson"] {--bg:#16090e;--panel:#2d141b;--tone:#982335;--glow:#491325;--accent:#ff9e96}
+      body[data-skin] {background:radial-gradient(ellipse at 60% 0,var(--glow),transparent 55%),var(--bg)}
+      body[data-skin] :is(section,#growth,#switcher) {background:var(--panel)}
+      body[data-skin] :is(#hero,#switcher button[aria-pressed=true],#activate,#sendLink,#play,#give,#submitIdea) {
+        background:linear-gradient(115deg,var(--tone),var(--glow));color:white}
+      body[data-skin] button:not(#close):not(.bubble):not([aria-pressed=true]) {border-color:var(--border)}
+      #skins {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+      #skins button {display:block;text-align:left;border:1px solid var(--border);padding:10px;font-size:13px;margin:0}
+      #skins button[aria-pressed=true] {border-color:var(--accent)}
+      #skins span {display:block;height:25px;border-radius:8px;margin-bottom:6px}
+      #idea,#giftPlan {font:inherit;color:inherit;width:100%;background:#0003;border:1px solid var(--border);border-radius:14px;padding:12px;margin:10px 0}
+      #giftPlan option {background:#191b2b;color:white}
+      #give,#submitIdea {background:#6547cd;justify-content:center;color:white}
+      #badges {margin:16px 0;padding:14px;border:1px solid var(--border);border-radius:16px}
+      #badges progress {width:100%;accent-color:var(--accent)}
+      #badges p {font-size:13px;margin:7px 0}
+      #badges .won {color:var(--accent)}
+      #giftBox small,#feedbackBox small {display:block;margin:6px 0}
     </style>
   </head>
   <body>
@@ -418,6 +439,7 @@
               </select>
             </div>
             <div id="personal">
+              <div id="badges"></div>
               <h2 id="bonusTitle"></h2>
               <small>Друг должен впервые запустить бота по вашей ссылке и подключить его к аккаунту. Бонус придёт один раз, даже без покупки.</small>
               <div class="numbers">
@@ -458,6 +480,13 @@
           <small id="expiry"></small>
           <div class="track"><div id="bar"></div></div>
           <small id="days"></small>
+        </section>
+        <section id="giftBox">
+          <h2>🎁 Подписка другу</h2>
+          <small>Ссылку получишь в чате с ботом. Её активирует первый получатель. Себе подарить нельзя.</small>
+          <select id="giftPlan" aria-label="Срок подарка"></select>
+          <button id="give">Подарить подписку</button>
+          <small id="giftInfo" role="status">Неиспользованные ссылки — команда /gifts в боте.</small>
         </section>
         <section id="arcade" hidden>
           <div class="row"><b id="arcLabel">МИНИ-ИГРА</b><small id="record"></small></div>
@@ -504,6 +533,12 @@
           >
         </section></div>
         <div id="settings" hidden>
+        <section><h2>Оформление</h2><div id="skins"></div><small id="skinInfo" role="status"></small></section>
+        <section id="feedbackBox"><h2>💌 Анонимный отзыв</h2>
+          <small>Администратор получит только текст. Не указывай личные данные. Ответить на отзыв нельзя.</small>
+          <textarea id="idea" rows="3" maxlength="800" aria-label="Текст отзыва" placeholder="Что стоит улучшить?"></textarea>
+          <button id="submitIdea">Отправить отзыв</button><small id="ideaStatus" role="status"></small>
+        </section>
         <section id="promoBox"><h2>Промокод</h2>
           <input id="code" maxlength="32" aria-label="Промокод" placeholder="Код из акции" autocomplete="off">
           <button id="activate">Активировать</button>
@@ -977,8 +1012,75 @@
         });
         offersObserver.observe(el("choices"));
       }
+      const palettes = {
+        cosmic:["Cosmic Purple","#5132bf","#a179ff"],black:["AMOLED Black","#000","#383838"],
+        ice:["Ice Blue","#184473","#5fd3ff"],sakura:["Sakura","#96316d","#ffb5d6"],
+        crimson:["Crimson","#7e1324","#ff685c"]
+      };
+      function renderSkins(x){
+        if(x.theme==="cosmic") delete document.body.dataset.skin;
+        else document.body.dataset.skin=x.theme;
+        el("skins").replaceChildren();
+        for(const [name,goal] of Object.entries(x.themes)){
+          const [title,left,right]=palettes[name];
+          const locked=x.friends<goal;
+          const b=document.createElement("button"),swatch=document.createElement("span");
+          swatch.style.background="linear-gradient(115deg,"+left+","+right+")";
+          b.append(swatch,(x.theme===name?"✓ ":"")+title,locked?" 🔒 "+goal:"");
+          b.setAttribute("aria-pressed",x.theme===name);
+          b.onclick=()=>run(async()=>{
+            if(locked){el("skinInfo").textContent="Нужно подключённых друзей: "+goal;return}
+            try{
+              const saved=await api("theme",{theme:name});
+              x.theme=saved.theme;
+              renderSkins(x);
+              el("skinInfo").textContent="Выбрана тема "+title;
+            }catch(e){el("skinInfo").textContent=e.message}
+          });
+          el("skins").append(b);
+        }
+      }
+      function renderExtras(x){
+        renderSkins(x);
+        const select=el("giftPlan"),prev=select.value;
+        select.replaceChildren(...x.gifts.map(g=>new Option(g.days+" дней · "+g.stars+" ⭐",g.plan)));
+        if(prev)select.value=prev;
+        const box=el("badges"),bar=document.createElement("progress");
+        const goals={1:"+"+state.bonus_days+" дня за каждого друга",3:"Тема Sakura"};
+        for(const [goal,days] of Object.entries(x.milestones))
+          goals[goal]="+"+days+" дней"+(goal==="10"?" и тема Crimson":"");
+        bar.max=25;bar.value=Math.min(25,x.friends);
+        box.replaceChildren("🏆 Подключили бота — "+x.friends,bar);
+        for(const [goal,label] of Object.entries(goals)){
+          const item=document.createElement("p"),won=x.friends>=Number(goal);
+          item.className=won?"won":"";
+          item.textContent=(won?"✓ ":"○ ")+goal+" · "+label;
+          box.append(item);
+        }
+      }
+      el("submitIdea").onclick=()=>run(async()=>{
+        const box=el("idea"),status=el("ideaStatus"),text=box.value.trim();
+        if(text.length<3){status.textContent="Напиши хотя бы 3 символа.";return}
+        box.readOnly=true;
+        try{
+          await api("feedback",{text});
+          box.value="";
+          status.textContent="Спасибо! Отзыв отправлен.";
+        }catch(e){status.textContent=e.message}finally{box.readOnly=false}
+      });
+      el("give").onclick=()=>run(async()=>{
+        const info=el("giftInfo");
+        try{
+          if(!tg.isVersionAtLeast("6.1"))throw Error("Обнови Telegram для оплаты.");
+          const {invoice_link}=await api("gift",{plan:el("giftPlan").value});
+          const status=await new Promise(resolve=>tg.openInvoice(invoice_link,resolve));
+          info.textContent=status==="cancelled"?"Оплата отменена.":status==="failed"?"Оплата не прошла.":
+            "После подтверждения оплаты ссылка придёт в бот. Проверить — /gifts. Не оплачивай повторно.";
+        }catch(e){info.textContent=e.message}
+      });
       async function refresh() {
         const s = (state = await api("me"));
+        if(s.extras)renderExtras(s.extras);
         const admin = s.plan === "admin";
         el("demo").hidden = true;
         el("growthTab").textContent = admin ? "Трафик" : "Друзья";

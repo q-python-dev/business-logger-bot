@@ -190,12 +190,12 @@ def create_app(bot, core):
             for k, v in core.PLANS.items()
             if core.can_buy(uid, k)
         ]
-        name = {"admin": "Админ-доступ", "manual": "Вручную", "bonus": "За приглашение"}.get(
+        name = {"admin": "Админ-доступ", "manual": "Вручную", "bonus": "За приглашение", "gift": "Подарочная"}.get(
             plan, core.PLANS.get(plan, ("Без тарифа",))[0]
         )
         return web.json_response(
             dict(
-                active=active,
+                extras=core.extras(uid), active=active,
                 bonus_days=core.CONNECTION_BONUS_DAYS,
                 plan=plan,
                 label=name,
@@ -302,8 +302,9 @@ def create_app(bot, core):
         history = core.db.execute("""SELECT 'Подключение друга' reason,c.days,c.rewarded_at stamp
             FROM referral_connections c JOIN referrals r USING(invitee) WHERE r.inviter=?
             UNION ALL SELECT 'Покупка друга',days,rewarded_at FROM referrals WHERE inviter=? AND days>0
+            UNION ALL SELECT 'Достижение · ' || goal || ' друзей',days,stamp FROM milestones WHERE uid=?
             UNION ALL SELECT 'Промокод',p.days,u.used_at FROM promo_uses u JOIN promo_codes p USING(code)
-            WHERE u.uid=? ORDER BY stamp DESC LIMIT 50""", (uid,uid,uid))
+            WHERE u.uid=? ORDER BY stamp DESC LIMIT 50""", (uid,uid,uid,uid))
         return web.json_response(dict(series=series,history=[dict(r) for r in history],**core.preferences(uid)))
 
     rounds = {}
@@ -374,6 +375,46 @@ def create_app(bot, core):
         core.mark_funnel(uid, "invoice")
         return web.json_response({"invoice_link": link})
 
+    feedback_limits = set()
+
+    async def feedback(request):
+        uid = request[uid_key]
+        body = await field(request, "text")
+        if not isinstance(body, str) or not 3 <= len(body.strip()) <= 800:
+            raise web.HTTPConflict(text="Напишите от 3 до 800 символов.")
+        if uid in feedback_limits:
+            raise web.HTTPConflict(text="Можно отправлять один отзыв в минуту.")
+        if not core.ADMIN_ID:
+            raise web.HTTPConflict(text="Приём отзывов пока не настроен.")
+        feedback_limits.add(uid)
+        asyncio.get_running_loop().call_later(60, feedback_limits.discard, uid)
+        try:
+            await bot.send_message(core.ADMIN_ID, "💌 Анонимный отзыв\n\n" + body.strip(),
+                                   parse_mode=None, disable_web_page_preview=True)
+        except (TelegramAPIError, TimeoutError):
+            raise web.HTTPConflict(text="Отзыв не доставлен. Повторите через минуту.") from None
+        return web.json_response({"sent": True})
+
+    async def set_theme(request):
+        uid = request[uid_key]
+        name = await field(request, "theme")
+        if not core.theme_allowed(uid, name, core.invite_stats(uid)[1]):
+            raise web.HTTPConflict(text="Тема ещё не открыта.")
+        with core.db:
+            core.db.execute("INSERT OR REPLACE INTO user_themes VALUES(?,?)", (uid, name))
+        return web.json_response({"theme": name})
+
+    async def gift(request):
+        uid = request[uid_key]
+        plan = await field(request, "plan")
+        if plan not in core.MAIN_PLANS:
+            raise web.HTTPBadRequest()
+        try:
+            link = await bot.create_invoice_link(**core.gift_invoice(uid, plan))
+        except (TelegramAPIError, TimeoutError):
+            raise web.HTTPConflict(text="Не удалось создать счёт. Попробуйте позже.") from None
+        return web.json_response({"invoice_link": link})
+
     async def toggle(request):
         uid = request[uid_key]
         value = await field(request, "value")
@@ -401,6 +442,9 @@ def create_app(bot, core):
             web.get("/api/growth", growth),
             web.post("/api/offers_seen", offers_seen),
             web.post("/api/invoice", invoice),
+            web.post("/api/theme", set_theme),
+            web.post("/api/feedback", feedback),
+            web.post("/api/gift", gift),
             web.post("/api/toggle_log_own", toggle),
         ]
     )

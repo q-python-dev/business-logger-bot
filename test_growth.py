@@ -210,6 +210,19 @@ class Growth(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.post("/api/offers_seen")).status, 401)
             self.assertEqual((await client.post("/api/offers_seen", headers=headers(802))).status, 200)
             bot.create_invoice_link.return_value = "https://t.me/$test"
+            async def post_extra(path, data):
+                return await client.post("/api/"+path, headers=headers(801), json=data)
+            self.assertEqual((await post_extra("theme", {"theme":"sakura"})).status,409)
+            self.assertEqual((await post_extra("theme", {"theme":"ice"})).status,200)
+            self.assertEqual(m.extras(801)["theme"],"ice")
+            self.assertEqual(m.extras(802)["theme"],"cosmic")
+            self.assertEqual((await post_extra("feedback", {"text":"My idea"})).status,200)
+            self.assertEqual(bot.send_message.call_args.args,(77,"💌 Анонимный отзыв\n\nMy idea"))
+            self.assertEqual((await post_extra("feedback", {"text":"Repeat"})).status,409)
+            self.assertEqual((await post_extra("gift", {"plan":"trial"})).status,400)
+            self.assertEqual((await post_extra("gift", {"plan":"year"})).status,200)
+            self.assertEqual(bot.create_invoice_link.call_args.kwargs["payload"],"gift:801:year")
+            bot.create_invoice_link.reset_mock()
             response = await client.post("/api/invoice", headers=headers(802), json={"plan":"month"})
             self.assertEqual(response.status, 200)
             self.assertEqual(m.funnel_counts()["offers"], 1)
@@ -634,3 +647,66 @@ class Growth(unittest.IsolatedAsyncioTestCase):
         bot.send_message.assert_awaited_once()
         self.assertNotIn("Подписка", bot.send_message.call_args.args[1])
         bot.download.assert_not_awaited()
+
+    def test_friend_thresholds(self):
+        token = m.invite_payload(900)
+        for friend in range(1, 26):
+            uid = 900 + friend
+            m.track_first_start(uid, "/start " + token)
+            m.upsert_conn(str(uid), uid, uid, True)
+            m.upsert_conn(str(uid), uid, uid, True)
+            self.assertEqual(m.theme_allowed(900, "sakura", m.extras(900)["friends"]), friend >= 3)
+        expiry = m.get_sub(900)["expires_at"]
+        m.backfill_milestones()
+        m.backfill_milestones()
+        self.assertEqual(m.get_sub(900)["expires_at"], expiry)
+        self.assertEqual(tuple(m.invite_stats(900)), (25,25,124))
+
+    async def test_gift(self):
+        bot = AsyncMock()
+        bot.me.return_value = SimpleNamespace(username="Ultra_Modex_bot")
+        payment = SimpleNamespace(invoice_payload="gift:801:month", currency="XTR",
+                                  total_amount=75, telegram_payment_charge_id="purchase1")
+        msg = SimpleNamespace(from_user=SimpleNamespace(id=801), successful_payment=payment, answer=AsyncMock())
+        self.assertIsNone(m.gift_plan(payment, 802))
+        payment.total_amount = 1
+        self.assertIsNone(m.gift_plan(payment, 801))
+        payment.total_amount = 75
+        await m.on_payment(msg, bot)
+        await m.on_payment(msg, bot)
+        self.assertIsNone(m.get_sub(801))
+        rows = m.db.execute("SELECT code FROM gifts").fetchall()
+        self.assertEqual(len(rows), 1)
+        code = rows[0][0]
+        self.assertIn(code, msg.answer.call_args.args[0])
+        self.assertIsNone(m.redeem_gift(801, code))
+        old = m.activate_sub(802, "month", 30)
+        exp = m.redeem_gift(802, code)
+        self.assertEqual(exp, old.replace(microsecond=0) + m.timedelta(days=30))
+        self.assertIsNone(m.redeem_gift(803, code))
+        self.assertIsNone(m.redeem_gift(802, code))
+
+    async def test_gift_checkout_link_and_confirmation(self):
+        bot = AsyncMock()
+        bot.me.return_value = SimpleNamespace(username="Ultra_Modex_bot")
+        buyer = SimpleNamespace(id=801)
+        q = SimpleNamespace(id="checkout", from_user=buyer, invoice_payload="gift:801:half",
+                            currency="XTR", total_amount=m.PLANS["half"][2],
+                            telegram_payment_charge_id="charge2")
+        await m.pre_checkout(q, bot)
+        self.assertTrue(bot.answer_pre_checkout_query.call_args.kwargs["ok"])
+        msg = SimpleNamespace(from_user=buyer, successful_payment=q, answer=AsyncMock())
+        await m.on_payment(msg, bot)
+        await m.list_gifts(msg, bot)
+        payload = msg.answer.call_args.args[0].split("?start=")[1]
+        friend = SimpleNamespace(id=803)
+        received = SimpleNamespace(chat=SimpleNamespace(type="private", id=803), from_user=friend,
+                                  text="/start " + payload, answer=AsyncMock(), edit_text=AsyncMock())
+        await m.cmd_start(received, bot)
+        self.assertIsNone(m.get_sub(803))
+        button = received.answer.call_args.kwargs["reply_markup"].inline_keyboard[0][0]
+        cb = SimpleNamespace(from_user=friend, data=button.callback_data, message=received, answer=AsyncMock())
+        await m.claim_gift(cb)
+        self.assertTrue(m.has_active_sub(803))
+        await m.list_gifts(msg, bot)
+        self.assertNotIn(payload, msg.answer.call_args.args[0])

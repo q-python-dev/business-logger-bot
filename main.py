@@ -185,6 +185,14 @@ def migrate_db():
             owner_id INTEGER PRIMARY KEY, keep_days INTEGER DEFAULT 0 NOT NULL,
             reminders INTEGER DEFAULT 0 NOT NULL, next_week INTEGER DEFAULT 0 NOT NULL,
             setup_sent INTEGER DEFAULT 0 NOT NULL, warned_expiry TEXT DEFAULT '' NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS milestones(
+            uid INTEGER, goal INTEGER, days INTEGER NOT NULL, stamp INTEGER NOT NULL, PRIMARY KEY(uid,goal))""")
+        db.execute("CREATE TABLE IF NOT EXISTS user_themes(uid INTEGER PRIMARY KEY,theme TEXT NOT NULL)")
+        db.execute("""CREATE TABLE IF NOT EXISTS gifts(
+            charge TEXT PRIMARY KEY, code TEXT UNIQUE NOT NULL, buyer INTEGER NOT NULL,
+            plan TEXT NOT NULL, stars INTEGER NOT NULL, created INTEGER NOT NULL,
+            recipient INTEGER, redeemed INTEGER)""")
+        db.execute("CREATE INDEX IF NOT EXISTS gifts_by_buyer ON gifts(buyer,recipient)")
         schema = """CREATE TABLE messages(
           owner_id INTEGER NOT NULL,chat_id INTEGER NOT NULL,message_id INTEGER NOT NULL,
           user_id INTEGER,username TEXT,date TEXT,text TEXT,media_type TEXT,file_path TEXT,
@@ -356,7 +364,7 @@ def activate_sub(owner_id, plan, days, is_trial=False, *, commit=True):
             pass
     new_exp = base + timedelta(days=days)
     # A standalone referral bonus does not consume an unused trial.
-    trial_used = (row["trial_used"] if row else 0) if plan == "bonus" else 1
+    trial_used = (row["trial_used"] if row else 0) if plan in ("bonus", "gift") else 1
     db.execute(
         """
     INSERT INTO subscriptions (owner_id, plan, expires_at, trial_used, created_at)
@@ -1251,6 +1259,7 @@ def reward_connection(uid, now):
     )
     if awarded.rowcount == 1:
         extend_inviter(row[0], CONNECTION_BONUS_DAYS)
+        award_milestones(row[0], invite_stats(row[0])[1], now)
 
 
 def reward_inviter(uid, plan, charge_id):
@@ -1274,8 +1283,9 @@ def reward_inviter(uid, plan, charge_id):
 def invite_stats(uid):
     return db.execute(
         """SELECT COUNT(*), COUNT(c.invitee), COALESCE(SUM(r.days + COALESCE(c.days, 0)), 0)
+           + (SELECT COALESCE(SUM(days),0) FROM milestones WHERE uid=?)
            FROM referrals r LEFT JOIN referral_connections c ON c.invitee=r.invitee
-           WHERE r.inviter=?""", (uid,)
+           WHERE r.inviter=?""", (uid,uid)
     ).fetchone()
 
 
@@ -1289,6 +1299,7 @@ async def show_invites(bot, uid, cb=None):
         "Друг должен впервые запустить бота по твоей ссылке. "
         f"Как только он подключит бота к аккаунту в Telegram Business, "
         f"ты получишь +{CONNECTION_BONUS_DAYS} дня подписки без покупки. Один раз за друга.\n\n"
+        "За 5, 10 и 25 подключённых друзей дополнительно +5, +14 и +30 дней соответственно.\n\n"
         "Дополнительно за его первую покупку основного тарифа\n"
         "Месяц — +7 дней · Полгода — +14 дней · Год — +30 дней\n"
         "За пробный тариф и повторные покупки дни не начисляются.\n\n"
@@ -1481,6 +1492,110 @@ async def cmd_traffic(msg: Message, bot: Bot):
         await msg.answer("\n".join(lines[offset:offset+32]), disable_web_page_preview=True)
 
 
+MILESTONES = {5: 5, 10: 14, 25: 30}
+THEMES = {"cosmic": 0, "black": 0, "ice": 0, "sakura": 3, "crimson": 10}
+
+
+def award_milestones(uid, count, now):
+    if uid == ADMIN_ID:
+        return
+    for goal, days in MILESTONES.items():
+        if count >= goal and db.execute(
+            "INSERT OR IGNORE INTO milestones VALUES(?,?,?,?)", (uid, goal, days, now)
+        ).rowcount:
+            extend_inviter(uid, days)
+
+
+def backfill_milestones():
+    with db:
+        for uid, count in db.execute(
+            """SELECT inviter, COUNT(*) FROM referrals JOIN referral_connections USING(invitee)
+               GROUP BY inviter HAVING COUNT(*) >= 5"""
+        ).fetchall():
+            award_milestones(uid, count, int(time.time()))
+
+
+def theme_allowed(uid, name, count):
+    return isinstance(name, str) and name in THEMES and (uid == ADMIN_ID or count >= THEMES[name])
+
+
+def extras(uid):
+    count = invite_stats(uid)[1]
+    row = db.execute("SELECT theme FROM user_themes WHERE uid=?", (uid,)).fetchone()
+    return dict(
+        theme=row[0] if row and theme_allowed(uid, row[0], count) else "cosmic",
+        themes={name: (0 if uid == ADMIN_ID else goal) for name, goal in THEMES.items()},
+        friends=count,
+        milestones=MILESTONES,
+        gifts=[dict(plan=k, days=PLANS[k][1], stars=PLANS[k][2]) for k in MAIN_PLANS],
+    )
+
+
+def gift_invoice(uid, plan):
+    label, days, price = PLANS[plan]
+    return dict(title="Подарок · " + label, description=f"Подписка другу на {days} дн. По одноразовой ссылке.",
+                payload=f"gift:{uid}:{plan}", currency="XTR", provider_token="",
+                prices=[LabeledPrice(label=label, amount=price)])
+
+
+def gift_plan(payment, uid):
+    for plan in MAIN_PLANS:
+        if (payment.invoice_payload == f"gift:{uid}:{plan}" and payment.currency == "XTR"
+                and payment.total_amount == PLANS[plan][2]):
+            return plan
+    return None
+
+
+async def deliver_gift(msg, bot, payment):
+    uid = msg.from_user.id
+    plan = gift_plan(payment, uid)
+    if not plan:
+        return await msg.answer("Не удалось сверить подарок. Напиши /paysupport.")
+    charge = payment.telegram_payment_charge_id
+    with db:
+        db.execute("""INSERT INTO gifts(charge,code,buyer,plan,stars,created)
+                      VALUES(?,?,?,?,?,?) ON CONFLICT(charge) DO NOTHING""",
+                   (charge, uuid.uuid4().hex, uid, plan, payment.total_amount, int(time.time())))
+        row = db.execute("SELECT code FROM gifts WHERE charge=? AND buyer=? AND plan=? AND recipient IS NULL",
+                         (charge, uid, plan)).fetchone()
+    if row:
+        username = (await bot.me()).username
+        await msg.answer(f"🎁 Подписка на {PLANS[plan][1]} дн. оплачена! Перешли ссылку другу. "
+                         f"Активировать её сможет один человек. Не публикуй ссылку.\\nhttps://t.me/{username}?start=gift_{row[0]}")
+
+
+@dp.message(Command("gifts"))
+async def list_gifts(msg: Message, bot: Bot):
+    rows = db.execute("SELECT plan,code FROM gifts WHERE buyer=? AND recipient IS NULL ORDER BY created DESC",
+                      (msg.from_user.id,)).fetchall()
+    if not rows:
+        return await msg.answer("Нет неиспользованных подарков.")
+    username = (await bot.me()).username
+    for i in range(0, len(rows), 20):
+        await msg.answer("🎁 Неиспользованные подарки\\n" + "\\n".join(
+            f"{PLANS[p][1]} дн. · https://t.me/{username}?start=gift_{code}" for p, code in rows[i:i+20]))
+
+
+def redeem_gift(uid, code):
+    if uid == ADMIN_ID:
+        return None
+    with db:
+        row = db.execute("""UPDATE gifts SET recipient=?, redeemed=? WHERE code=? AND buyer<>?
+                            AND recipient IS NULL RETURNING plan""", (uid, int(time.time()), code, uid)).fetchone()
+        if row:
+            return activate_sub(uid, "gift", PLANS[row[0]][1], commit=False)
+    return None
+
+
+@dp.callback_query(F.data.startswith("redeem:"))
+async def claim_gift(cb: CallbackQuery):
+    expiry = redeem_gift(cb.from_user.id, cb.data[7:])
+    if not expiry:
+        return await cb.answer("Подарок недоступен или уже активирован.", show_alert=True)
+    await cb.answer("Подарок активирован!")
+    await cb.message.edit_text(f"🎁 Подписка до {expiry:%d.%m.%Y %H:%M}. Открой /menu.")
+
+
 @dp.message(Command("start"))
 async def cmd_start(msg: Message, bot: Bot):
     try:
@@ -1488,6 +1603,18 @@ async def cmd_start(msg: Message, bot: Bot):
             track_first_start(msg.from_user.id, msg.text)
     except sqlite3.Error as exc:
         print("Attribution unavailable", type(exc).__name__)
+    args = (msg.text or "").split()
+    if len(args) == 2 and args[1].startswith("gift_"):
+        code = args[1][5:]
+        gift = db.execute("SELECT buyer,plan FROM gifts WHERE code=? AND recipient IS NULL", (code,)).fetchone()
+        if not gift:
+            return await msg.answer("Ссылка недействительна или подарок уже активирован.")
+        if gift[0] == msg.from_user.id:
+            return await msg.answer("Перешли ссылку другу. Получить её снова можно через /gifts.")
+        if msg.from_user.id == ADMIN_ID:
+            return await msg.answer("У тебя уже бессрочный доступ. Подарок не использован.")
+        return await msg.answer(f"🎁 Тебе подарили {PLANS[gift[1]][1]} дней Ultra Modex!",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[nav("Получить подарок", "redeem:" + code)]))
     await send_welcome(bot, msg.chat.id, (await bot.me()).username)
 
 
@@ -1881,6 +2008,10 @@ def reserve_checkout(uid, query_id, trial):
 @dp.pre_checkout_query()
 async def pre_checkout(q: PreCheckoutQuery, bot: Bot):
     uid = q.from_user.id
+    if q.invoice_payload.startswith("gift:"):
+        valid = bool(gift_plan(q, uid))
+        return await bot.answer_pre_checkout_query(q.id, ok=valid,
+            error_message=None if valid else "Проверь сумму и создай новый счёт.")
     plan = payment_plan(q, uid)
     ok = can_buy(uid, plan)
     if ok:
@@ -1905,6 +2036,8 @@ async def pre_checkout(q: PreCheckoutQuery, bot: Bot):
 async def on_payment(msg: Message, bot: Bot):
     sp: SuccessfulPayment = msg.successful_payment
     uid = msg.from_user.id
+    if sp.invoice_payload.startswith("gift:"):
+        return await deliver_gift(msg, bot, sp)
     plan = payment_plan(sp, uid)
     if not plan:
         return await msg.answer(
@@ -2533,6 +2666,7 @@ async def maintenance(bot):
 
 
 async def main():
+    backfill_milestones()
     if not BOT_TOKEN:
         raise RuntimeError(
             "Не задан BOT_TOKEN. Установите переменную окружения BOT_TOKEN."
