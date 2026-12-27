@@ -138,7 +138,7 @@ def create_app(bot, core):
                 "SELECT count(*),count(*) FILTER(WHERE enabled=1) FROM connections WHERE owner_id=?",
                 (uid,),
             ).fetchone()
-            vpn_route = request.path in ("/api/vpn", "/api/vpn_link", "/api/vpn_invoice")
+            vpn_route = request.path in ("/api/vpn", "/api/vpn_free", "/api/vpn_link", "/api/vpn_invoice")
             if uid != core.ADMIN_ID and not conn[0] and not core.get_sub(uid) and not (
                 vpn_route and vpn.enabled_for(core, uid)
             ):
@@ -172,6 +172,11 @@ def create_app(bot, core):
 
     async def demo_video(request):
         return web.FileResponse(Path(__file__).with_name("welcome.mp4"))
+
+    async def vpn_free(request):
+        if await field(request, "activate") is not True:
+            raise web.HTTPBadRequest()
+        return web.json_response({"granted": vpn.claim_free(core, request[uid_key])})
 
     async def vpn_info(request):
         return web.json_response(vpn.status(core, request[uid_key]))
@@ -456,6 +461,7 @@ def create_app(bot, core):
             web.get("/welcome.mp4", demo_video),
             web.get("/app", page),
             web.get("/api/vpn", vpn_info),
+            web.post("/api/vpn_free", vpn_free),
             web.post("/api/vpn_link", vpn_link),
             web.post("/api/vpn_invoice", vpn_invoice),
             web.get("/api/me", me),
