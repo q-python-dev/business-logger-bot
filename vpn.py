@@ -1,5 +1,7 @@
 """H1 panel integration. The SQLite entitlement survives restarts and API outages."""
 import asyncio
+from datetime import datetime, timedelta, timezone
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 import logging
 import os
 import time
@@ -21,6 +23,14 @@ log = logging.getLogger(__name__)
 
 
 def migrate(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS vpn_metrics(
+        id INTEGER PRIMARY KEY CHECK(id=1), since INTEGER NOT NULL,
+        referral_days INTEGER NOT NULL DEFAULT 0)""")
+    db.execute("INSERT OR IGNORE INTO vpn_metrics(id,since) VALUES(1,?)", (int(time.time()),))
+    db.execute("CREATE TABLE IF NOT EXISTS vpn_trials(uid INTEGER PRIMARY KEY, started INTEGER NOT NULL)")
+    db.execute("""CREATE TABLE IF NOT EXISTS vpn_notices(
+        uid INTEGER PRIMARY KEY, expires INTEGER NOT NULL, stage INTEGER NOT NULL,
+        retry INTEGER NOT NULL)""")
     db.execute("CREATE TABLE IF NOT EXISTS vpn_unused_trial(uid INTEGER PRIMARY KEY)")
     db.execute("""CREATE TABLE IF NOT EXISTS vpn_access(
         uid INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, expires INTEGER NOT NULL,
@@ -43,6 +53,7 @@ def referral_bonus(core, uid):
     if access(core, uid) is None and not paid_before(core, uid):
         core.db.execute("INSERT OR IGNORE INTO vpn_unused_trial VALUES(?)", (uid,))
     extend(core, uid, 2)
+    core.db.execute("UPDATE vpn_metrics SET referral_days=referral_days+2 WHERE id=1")
 
 
 def claim_free(core, uid):
@@ -51,11 +62,13 @@ def claim_free(core, uid):
     with core.db:
         if core.db.execute("DELETE FROM vpn_unused_trial WHERE uid=?", (uid,)).rowcount:
             extend(core, uid, 3)
-            return True
-        return bool(core.db.execute("""
+        elif not core.db.execute("""
             INSERT INTO vpn_access(uid,name,expires) VALUES(?,?,?)
             ON CONFLICT(uid) DO NOTHING""",
-            (uid, "um"+uuid.uuid4().hex[:16], int(time.time())+72*3600)).rowcount)
+            (uid, "um"+uuid.uuid4().hex[:16], int(time.time())+72*3600)).rowcount:
+            return False
+        core.db.execute("INSERT INTO vpn_trials VALUES(?,?)", (uid, int(time.time())))
+        return True
 
 
 def paid_before(core, uid):
@@ -252,3 +265,86 @@ async def details(core, uid):
     if not row or row["expires"] <= time.time() or row["synced"] != row["expires"]:
         raise PanelError("pending")
     return await client(row)
+
+
+MSK = timezone(timedelta(hours=3))
+
+
+def statistics(core):
+    now = int(time.time())
+    today = datetime.fromtimestamp(now, MSK)
+    start = int(today.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
+    db = core.db
+    since, days = db.execute("SELECT since,referral_days FROM vpn_metrics").fetchone()
+    active, pending = db.execute("""SELECT count(*), coalesce(sum(synced!=expires),0)
+        FROM vpn_access WHERE expires>? AND uid!=?""", (now, core.ADMIN_ID)).fetchone()
+    trials, converted = db.execute("""SELECT count(*),coalesce(sum(EXISTS(
+        SELECT 1 FROM charges c WHERE c.owner_id=t.uid AND c.paid_at>=t.started
+        AND (c.plan GLOB 'vpn_*' OR c.plan GLOB 'premium_*'))),0) FROM vpn_trials t""").fetchone()
+    stars = dict(db.execute("""SELECT substr(plan,1,instr(plan,'_')-1),sum(stars)
+        FROM charges WHERE paid_at BETWEEN ? AND ? AND
+        (plan GLOB 'vpn_*' OR plan GLOB 'premium_*') GROUP BY 1""", (start, now)))
+    rate = f"{converted/trials:.1%}" if trials else "нет данных"
+    return (
+        f"🌐 VPN · {today:%d.%m.%Y %H:%M} МСК\n"
+        f"Действующих доступов, включая бонусы и пробные — {active}\n"
+        f"Из них ожидают синхронизации — {pending}\n\n"
+        f"С {datetime.fromtimestamp(since, MSK):%d.%m.%Y %H:%M} МСК\n"
+        f"Активировали бесплатные 72 часа — {trials}\n"
+        f"Затем купили VPN или Premium — {converted} ({rate})\n"
+        f"Выдано дней VPN за друзей — {days}\n\n"
+        f"За {today:%m.%Y} до вычетов — {sum(stars.values())} ⭐\n"
+        f"VPN — {stars.get('vpn',0)} ⭐ · Premium целиком — {stars.get('premium',0)} ⭐"
+    )
+
+
+async def send_notices(core, bot):
+    db = core.db
+    now = int(time.time())
+    # Only the most recent stage is relevant after downtime.
+    rows = db.execute("""WITH due AS (
+        SELECT uid,expires,CASE WHEN expires<=? THEN 3 WHEN expires<=? THEN 2 ELSE 1 END stage
+        FROM vpn_access WHERE uid!=? AND expires BETWEEN ? AND ?)
+        SELECT d.* FROM due d LEFT JOIN vpn_notices n USING(uid)
+        WHERE n.uid IS NULL OR n.expires!=d.expires OR n.stage<d.stage
+        OR (n.retry>0 AND n.retry<=?)
+        ORDER BY d.expires LIMIT 40""",
+        (now, now+10800, core.ADMIN_ID, now-86400, now+86400, now)).fetchall()
+    for uid, end, stage in rows:
+        current = access(core, uid)
+        if not current or current["expires"] != end:
+            continue
+        stamp = datetime.fromtimestamp(end, MSK).strftime("%d.%m %H:%M")
+        text = (f"🌐 Срок VPN истёк {stamp} МСК." if stage == 3 else
+                f"🌐 До окончания VPN осталось не больше {24 if stage == 1 else 3} ч. Доступ до {stamp} МСК.")
+        buttons = [core.nav("Продлить VPN", "vpn_menu"),
+                   core.nav("Пригласить друга · +2 дня VPN", "invite")]
+        retry = 0
+        pause = 0
+        try:
+            await bot.send_message(uid, text + "\nЗа первое подключение друга к Telegram Business по твоему приглашению получишь 2 дня VPN.",
+                                   reply_markup=core.InlineKeyboardMarkup(inline_keyboard=buttons))
+        except TelegramForbiddenError:
+            pass
+        except TelegramRetryAfter as exc:
+            pause = exc.retry_after
+            retry = int(time.time()) + pause
+        except Exception as exc:
+            log.warning("VPN reminder: %s", type(exc).__name__)
+            retry = int(time.time()) + 600
+        with db:
+            db.execute("INSERT OR REPLACE INTO vpn_notices VALUES(?,?,?,?)", (uid, end, stage, retry))
+        if pause:
+            await asyncio.sleep(pause)
+            return
+        await asyncio.sleep(0.1)
+
+
+async def notice_worker(core, bot):
+    while True:
+        try:
+            if ENABLED:
+                await send_notices(core, bot)
+        except Exception:
+            log.exception("VPN reminders failed")
+        await asyncio.sleep(60)
