@@ -37,21 +37,42 @@ def enabled_for(core, uid):
         "SELECT 1 FROM acquisition WHERE owner_id=?", (uid,)).fetchone() is not None)
 
 
+def claim_free(core, uid):
+    """The first VPN entitlement doubles as the permanent redemption marker."""
+    if not ENABLED or uid == core.ADMIN_ID or paid_before(core, uid):
+        return False
+    with core.db:
+        return bool(core.db.execute("""
+            INSERT INTO vpn_access(uid,name,expires) VALUES(?,?,?)
+            ON CONFLICT(uid) DO NOTHING""",
+            (uid, "um"+uuid.uuid4().hex[:16], int(time.time())+72*3600)).rowcount)
+
+
+def paid_before(core, uid):
+    # A free activation must not consume the existing paid 7-day offer.
+    return core.db.execute("""
+        SELECT 1 FROM charges WHERE owner_id=?
+        AND (plan GLOB 'vpn_*' OR plan GLOB 'premium_*') LIMIT 1""",
+        (uid,)).fetchone() is not None
+
+
 def status(core, uid):
     if not ENABLED:
         return None
     row = access(core, uid)
     end = row["expires"] if row else 0
     active = end > time.time()
+    paid = paid_before(core, uid)
     offers = []
     if uid != core.ADMIN_ID:
         for product, prices in PRICES.items():
             for term, price in prices.items():
-                if term == "trial" and row:
+                if term == "trial" and paid:
                     continue
                 offers.append(dict(id=product+"_"+term, product=product,
                                    days=core.PLANS[term][1], price=price))
     return dict(active=active, expires=end, pending=active and row["synced"] != end,
+                free_available=row is None and not paid and uid != core.ADMIN_ID,
                 offers=offers, admin=uid == core.ADMIN_ID)
 
 
@@ -63,7 +84,7 @@ def parse(plan):
 def available(core, uid, plan):
     pair = parse(plan)
     return bool(ENABLED and pair and uid != core.ADMIN_ID and
-                (pair[1] != "trial" or not access(core, uid)))
+                (pair[1] != "trial" or not paid_before(core, uid)))
 
 
 def invoice(core, uid, plan):
@@ -117,7 +138,10 @@ def record(core, uid, payment):
                 ON CONFLICT(charge_id) DO NOTHING""",
                 (charge, uid, plan, payment.total_amount, int(time.time()))).rowcount:
             return "duplicate"
-        if term == "trial" and access(core, uid):
+        if term == "trial" and core.db.execute("""
+                SELECT 1 FROM charges WHERE owner_id=? AND charge_id<>?
+                AND (plan GLOB 'vpn_*' OR plan GLOB 'premium_*') LIMIT 1""",
+                (uid, charge)).fetchone():
             core.db.execute("DELETE FROM charges WHERE charge_id=?", (charge,))
             return "refund"
         days = core.PLANS[term][1]
