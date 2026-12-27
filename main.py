@@ -2179,8 +2179,20 @@ async def handle_owner_reply(msg: Message, bot: Bot, owner: int, target: int) ->
         return "Ответ относится к другому чату."
     key = (owner, msg.chat.id, r.message_id)
     rec = get_msg(*key)
-    if r.has_protected_content or (rec and rec["file_path"] == PROTECTED_SENTINEL):
-        return "Вложение защищено от сохранения."
+    protected_now = bool(r.has_protected_content)
+    protected_before = rec is not None and rec["file_path"] == PROTECTED_SENTINEL
+    if protected_now or protected_before:
+        source = "Telegram и база" if protected_now and protected_before else (
+            "Telegram" if protected_now else "только база"
+        )
+        kind = detect_media(r)[0] or (rec["media_type"] if rec else None)
+        if kind or (r.content_type == "unknown" and not r.caption):
+            notice = "🔒 Бот не сохраняет защищённые вложения."
+            if not has_active_sub(owner):
+                notice += " Подписка не активна. Покупка не снимет защиту."
+            notice += "\nЕсли нужен файл, попроси отправителя прислать его обычным сообщением."
+            await bot.send_message(target, notice)
+        return f"Защита ({source}). Тип — {media_type_ru(kind) if kind else 'не определён'}."
     if had_file(rec):
         return "В журнале уже есть путь к файлу. Повторная отправка пропущена."
     if rec is None and (not r.date or not 0 <= time.time() - r.date.timestamp() < 7200):

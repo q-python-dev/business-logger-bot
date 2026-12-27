@@ -597,3 +597,40 @@ class Growth(unittest.IsolatedAsyncioTestCase):
         bot.send_message.assert_awaited_once()
         self.assertIn("Подписка не активна", bot.send_message.call_args.args[1])
         bot.download.assert_not_awaited()
+
+    async def test_protected_reply_sources(self):
+        for flag, stored, source in (
+            (True, False, "Telegram"),
+            (False, True, "только база"),
+            (True, True, "Telegram и база"),
+        ):
+            with self.subTest(source=source):
+                bot = AsyncMock()
+                msg = self.voice_reply(
+                    voice=dict(file_id="v", file_unique_id="u", duration=3),
+                    has_protected_content=flag,
+                )
+                if stored:
+                    m.save_msg(801, 90, 1, 2, "Bob", "", "", "voice", m.PROTECTED_SENTINEL)
+                with patch.object(m, "_reply_checks", {801: ""}):
+                    await m.on_business_message(msg, bot)
+                    self.assertIn(f"({source})", m._reply_checks[801])
+                    self.assertIn("голосовое", m._reply_checks[801])
+                bot.send_message.assert_awaited_once()
+                self.assertEqual(bot.send_message.call_args.args[0], 801)
+                self.assertIn("Покупка не снимет защиту", bot.send_message.call_args.args[1])
+                bot.download.assert_not_awaited()
+
+    async def test_protected_photo_subscriber_and_text(self):
+        bot = AsyncMock()
+        m.activate_sub(801, "manual", 1)
+        await m.on_business_message(self.voice_reply(has_protected_content=True, text="ok"), bot)
+        bot.send_message.assert_not_awaited()
+        msg = self.voice_reply(
+            has_protected_content=True,
+            photo=[dict(file_id="p", file_unique_id="u", width=5, height=5)],
+        )
+        await m.on_business_message(msg, bot)
+        bot.send_message.assert_awaited_once()
+        self.assertNotIn("Подписка", bot.send_message.call_args.args[1])
+        bot.download.assert_not_awaited()
