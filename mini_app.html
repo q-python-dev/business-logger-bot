@@ -384,7 +384,7 @@
       #vpnView {background:linear-gradient(140deg,#152452,#29194b);padding:18px}
       #vpnView button,#vpnKey {margin-top:10px}
       #vpnView small {display:block;margin:10px 0;line-height:1.45}
-      #vpnView .actions button[aria-pressed=true],#vpnGet,#vpnCopy {background:linear-gradient(120deg,#375adb,#7946db);color:white}
+      #vpnView .actions button[aria-pressed=true],#vpnGet,#vpnCopy,#vpnFree {background:linear-gradient(120deg,#375adb,#7946db);color:white}
       #vpnPrices button {display:flex;justify-content:space-between}
       #vpnBadge {color:#70e7c2}
     </style>
@@ -411,6 +411,10 @@
         <div class="row"><small>POLAND · 01</small><b id="vpnBadge"></b></div>
         <h2>🌐 Ultra Modex VPN</h2>
         <small id="vpnEnd"></small>
+        <div id="vpnTrial" hidden>
+          <button id="vpnFree">🎁 Активировать 3 дня VPN бесплатно</button>
+          <small>72 часа с момента нажатия. Без списаний. Платный тариф на 7 дней останется доступен.</small>
+        </div>
         <button id="vpnGet" hidden>Получить ссылку подключения</button>
         <div id="vpnData" hidden>
           <small id="vpnUsage"></small>
@@ -1146,6 +1150,7 @@
         if(!v){el("vpnView").hidden=true;return}
         el("vpnBadge").textContent=v.pending?"Настраиваем":v.admin?"Админ":v.active?"Активен":"Не активен";
         el("vpnEnd").textContent=(v.admin?"Админ-доступ":v.expires?(v.active?"До ":"Истёк ")+new Date(v.expires*1000).toLocaleString("ru-RU"):"Без подключения чатов")+" · до 3 устройств";
+        el("vpnTrial").hidden=!v.free_available;
         el("vpnGet").hidden=!v.admin&&(!v.active||v.pending);
         el("vpnStore").hidden=v.admin;
         showProduct(product);
@@ -1154,6 +1159,11 @@
       el("vpnRefresh").onclick=()=>run(vpnLoad);
       el("vpnOnly").onclick=()=>showProduct("vpn");
       el("vpnBoth").onclick=()=>showProduct("premium");
+      el("vpnFree").onclick=()=>run(async()=>{
+        const result=await api("vpn_free",{activate:true});
+        await vpnLoad();
+        notice(result.granted?"VPN активирован на 3 дня. Бот сообщит, когда ссылка будет готова.":"Бесплатный период уже недоступен.");
+      });
       el("vpnGet").onclick=()=>run(async()=>{
         const d=await api("vpn_link",{});
         el("vpnUsage").textContent="Устройств "+(d.devices??"—")+" / 3 · Трафик "+(d.gb??"—")+" ГБ";
