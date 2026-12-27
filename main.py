@@ -2247,6 +2247,12 @@ def stats_summary():
             f"Активации промокодов: {uses} · /promo"]
 
 
+@dp.message(Command("vpnstats"))
+async def cmd_vpnstats(msg: Message):
+    if ADMIN_ID and msg.chat.type == "private" and msg.from_user.id == ADMIN_ID:
+        await msg.answer(vpn.statistics(sys.modules[__name__]))
+
+
 @dp.message(Command("stats"))
 async def cmd_stats(msg: Message):
     if msg.chat.type != "private":
@@ -2763,6 +2769,7 @@ async def main():
     async with bot:
         runner = await start_server(bot, sys.modules[__name__], PORT)
         vpn_worker = asyncio.create_task(vpn.worker(sys.modules[__name__], bot))
+        notices = asyncio.create_task(vpn.notice_worker(sys.modules[__name__], bot))
         worker = asyncio.create_task(maintenance(bot))
         try:
             await set_commands(bot)
@@ -2775,7 +2782,8 @@ async def main():
         finally:
             worker.cancel()
             vpn_worker.cancel()
-            await asyncio.gather(worker, vpn_worker, return_exceptions=True)
+            notices.cancel()
+            await asyncio.gather(worker, vpn_worker, notices, return_exceptions=True)
             await runner.cleanup()
             db.close()
 
