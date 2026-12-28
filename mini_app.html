@@ -1140,8 +1140,8 @@
           el("vpnPrices").append(b);
         }
       }
-      async function vpnLoad(){
-        vpnState=await api("vpn");
+      async function vpnLoad(opened=false){
+        vpnState=await api(opened===true?"vpn?opened=1":"vpn");
         const v=vpnState;
         el("vpnKey").value="";
         el("vpnData").hidden=true;
@@ -1155,7 +1155,7 @@
         el("vpnStore").hidden=v.admin;
         showProduct(product);
       }
-      el("vpnTab").onclick=()=>run(async()=>{selectTab("vpnView");await vpnLoad()});
+      el("vpnTab").onclick=()=>run(async()=>{selectTab("vpnView");await vpnLoad(true)});
       el("vpnRefresh").onclick=()=>run(vpnLoad);
       el("vpnOnly").onclick=()=>showProduct("vpn");
       el("vpnBoth").onclick=()=>showProduct("premium");
