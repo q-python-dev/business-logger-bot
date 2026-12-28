@@ -179,7 +179,10 @@ def create_app(bot, core):
         return web.json_response({"granted": vpn.claim_free(core, request[uid_key])})
 
     async def vpn_info(request):
-        return web.json_response(vpn.status(core, request[uid_key]))
+        info = vpn.status(core, request[uid_key])
+        if info and request.query.get("opened") == "1":
+            vpn.track_open(core, request[uid_key])
+        return web.json_response(info)
 
     async def vpn_link(request):
         try:
