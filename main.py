@@ -1953,6 +1953,7 @@ def vpn_menu(uid):
     info = vpn.status(sys.modules[__name__], uid)
     if not info:
         return "VPN временно недоступен.", None
+    vpn.track_open(sys.modules[__name__], uid)
     lines = ["🌐 <b>Ultra Modex VPN · Польша</b>", "До 3 устройств · без автопродления"]
     rows = []
     if info["free_available"]:

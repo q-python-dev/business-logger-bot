@@ -162,7 +162,14 @@ class VPN(unittest.IsolatedAsyncioTestCase):
         m.upsert_conn("new", 22, 22, True)
         m.upsert_conn("new", 22, 22, True)
         m.migrate_db()
+        m.vpn_menu(21)
+        vpn.track_open(m, 21)
+        vpn.track_open(m, 22)
+        vpn.track_open(m, m.ADMIN_ID)
         report = vpn.statistics(m)
+        self.assertIn("с обновления — 2 (по приглашению — 1)", report)
+        self.assertIn("в бот по приглашению — 1", report)
+        self.assertIn("за всё время — 1", report)
         for part in ("72 часа — 1", "1 (100.0%)", "друзей — 2", "238 ⭐"):
             self.assertIn(part, report)
 
