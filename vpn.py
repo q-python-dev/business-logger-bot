@@ -27,6 +27,7 @@ def migrate(db):
         id INTEGER PRIMARY KEY CHECK(id=1), since INTEGER NOT NULL,
         referral_days INTEGER NOT NULL DEFAULT 0)""")
     db.execute("INSERT OR IGNORE INTO vpn_metrics(id,since) VALUES(1,?)", (int(time.time()),))
+    db.execute("CREATE TABLE IF NOT EXISTS vpn_opens(uid INTEGER PRIMARY KEY)")
     db.execute("CREATE TABLE IF NOT EXISTS vpn_trials(uid INTEGER PRIMARY KEY, started INTEGER NOT NULL)")
     db.execute("""CREATE TABLE IF NOT EXISTS vpn_notices(
         uid INTEGER PRIMARY KEY, expires INTEGER NOT NULL, stage INTEGER NOT NULL,
@@ -270,12 +271,27 @@ async def details(core, uid):
 MSK = timezone(timedelta(hours=3))
 
 
+def track_open(core, uid):
+    if not ENABLED or uid == core.ADMIN_ID:
+        return
+    with core.db:
+        core.db.execute("INSERT OR IGNORE INTO vpn_opens VALUES(?)", (uid,))
+
+
 def statistics(core):
     now = int(time.time())
     today = datetime.fromtimestamp(now, MSK)
     start = int(today.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
     db = core.db
     since, days = db.execute("SELECT since,referral_days FROM vpn_metrics").fetchone()
+    opened, invited = db.execute("""SELECT count(*), count(r.invitee)
+        FROM vpn_opens o LEFT JOIN referrals r ON r.invitee=o.uid
+        WHERE o.uid!=?""", (core.ADMIN_ID,)).fetchone()
+    buyers = db.execute("""SELECT count(DISTINCT owner_id) FROM charges
+        WHERE owner_id!=? AND (plan GLOB 'vpn_*' OR plan GLOB 'premium_*')""",
+        (core.ADMIN_ID,)).fetchone()[0]
+    referrals = db.execute("SELECT count(*) FROM referrals WHERE invitee!=?",
+                           (core.ADMIN_ID,)).fetchone()[0]
     active, pending = db.execute("""SELECT count(*), coalesce(sum(synced!=expires),0)
         FROM vpn_access WHERE expires>? AND uid!=?""", (now, core.ADMIN_ID)).fetchone()
     trials, converted = db.execute("""SELECT count(*),coalesce(sum(EXISTS(
@@ -287,6 +303,9 @@ def statistics(core):
     rate = f"{converted/trials:.1%}" if trials else "нет данных"
     return (
         f"🌐 VPN · {today:%d.%m.%Y %H:%M} МСК\n"
+        f"Открыли раздел VPN с обновления — {opened} (по приглашению — {invited})\n"
+        f"Всего пришли в бот по приглашению — {referrals}\n"
+        f"Покупатели VPN или Premium за всё время — {buyers}\n\n"
         f"Действующих доступов, включая бонусы и пробные — {active}\n"
         f"Из них ожидают синхронизации — {pending}\n\n"
         f"С {datetime.fromtimestamp(since, MSK):%d.%m.%Y %H:%M} МСК\n"
