@@ -20,6 +20,38 @@ class VPN(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(vpn, "ENABLED", True))
         m.track_first_start(21, "/start")
 
+    def test_home_vpn_trial(self):
+        with patch.object(m, "WEBAPP_URL", "https://example.org"):
+            home = m.rich_home(21)
+            rows = [r.buttons for r in home.blocks if r.type == "buttons"]
+            self.assertEqual([len(r) for r in rows], [1, 1, 2, 2, 2])
+            self.assertIn("3 дня бесплатно", rows[0][0].text)
+            self.assertEqual(rows[0][0].style, "success")
+            self.assertEqual(rows[1][0].web_app.url, "https://example.org/app")
+            self.assertEqual([b.callback_data for r in rows for b in r],
+                             ["vpn_menu", None, "vpn_menu", "setup", "sub_menu",
+                              "invite", "journal", "full_help"])
+            inline = m.start_inline("Ultra_Modex_bot", 21).inline_keyboard
+            self.assertEqual([[b.text for b in r] for r in rows],
+                             [[b.text for b in r] for r in inline])
+            self.assertIsNone(vpn.access(m, 21))
+            self.assertIn("vpn_free", str(m.vpn_menu(21)))
+            self.assertTrue(vpn.claim_free(m, 21))
+            self.assertNotIn("3 дня бесплатно", str(m.rich_home(21)))
+            self.assertIn("Мой VPN", str(m.rich_home(21)))
+            self.assertEqual(m.vpn_menu(21)[1].inline_keyboard[-1][1].callback_data, "home")
+
+    def test_home_vpn_without_app(self):
+        with patch.object(m, "WEBAPP_URL", ""):
+            m.upsert_conn("new21", 21, 21, True)
+            self.assertEqual(m.home_rows(21)[1][1].callback_data, "menu_last")
+            self.assertNotIn("3 дня бесплатно", str(m.rich_home(m.ADMIN_ID)))
+            self.assertNotIn("vpn_menu", str(m.rich_home(-100)))
+            pay_user = 22
+            m.db.execute("INSERT INTO charges VALUES(?, ?, 'vpn_month', 99, ?)",
+                         ("vpn-paid", pay_user, int(m.time.time())))
+            self.assertNotIn("3 дня бесплатно", str(m.rich_home(pay_user)))
+
     @patch("vpn.time.time", return_value=1800000000)
     def test_referral_days(self, clock):
         for uid in (22, 23):

@@ -808,6 +808,8 @@ def copy_username_button(bot_username):
 
 
 def start_inline(bot_username: str, owner_id=None):
+    if vpn.ENABLED and owner_id and owner_id > 0:
+        return InlineKeyboardMarkup(inline_keyboard=home_rows(owner_id))
     copy_btn = copy_username_button(bot_username)
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -1014,7 +1016,21 @@ def nav(label, action):
     return [InlineKeyboardButton(text=label, callback_data=action)]
 
 
-def home_rows():
+def home_rows(uid):
+    if vpn.ENABLED and uid and uid > 0:
+        info = vpn.status(sys.modules[__name__], uid)
+        trial = [nav("🎁 VPN · 3 дня бесплатно", "vpn_menu")] if info["free_available"] else []
+        return [
+            *trial,
+            *app_rows(),
+            [InlineKeyboardButton(text="🌐 Мой VPN", callback_data="vpn_menu"),
+             InlineKeyboardButton(text="📝 Журнал", callback_data="menu_last" if connected(uid) else "setup")],
+            [InlineKeyboardButton(text="💎 Подписка", callback_data="sub_menu"),
+             InlineKeyboardButton(text="🎁 Пригласить друга", callback_data="invite")],
+            [InlineKeyboardButton(text="⚙️ Настройки", callback_data="journal"),
+             InlineKeyboardButton(text="💬 Помощь", callback_data="full_help")],
+        ]
+
     primary = app_rows("Открыть приложение") or [nav("Последние события", "menu_last")]
     return [
         *primary,
@@ -1059,9 +1075,11 @@ def rich_panel(text, rows, banner=None, *, main_menu=False):
 
 
 def rich_home(uid, banner=None):
+    if vpn.ENABLED and uid > 0:
+        return rich_panel(welcome_caption(uid), home_rows(uid), banner, main_menu=True)
     detail = ("🟢 Подключено. Журнал доступен в настройках."
               if connected(uid) else "Чтобы начать, подключи бота к чатам.")
-    return rich_panel("<b>👋 Главное меню</b>\n\n" + detail, home_rows(),
+    return rich_panel("<b>👋 Главное меню</b>\n\n" + detail, home_rows(uid),
                       banner, main_menu=True)
 
 
@@ -1112,6 +1130,10 @@ def connected(uid):
 
 
 def welcome_caption(uid):
+    if vpn.ENABLED and uid > 0:
+        detail = ("🟢 Журнал подключён. Последние события — в разделе «Журнал»."
+                  if connected(uid) else "Чтобы подключить чаты, открой «Журнал».")
+        return "<b>👋 Ultra Modex · Главное меню</b>\n\nVPN работает без подключения чатов. " + detail
     if connected(uid):
         return "<b>Ultra Modex</b> · 🟢 Подключено\n\nОткройте журнал, чтобы проверить последние события и настройки."
     return HOME.replace("Для подключения откройте <b>«Инструкцию»</b>.",
@@ -1950,7 +1972,8 @@ def vpn_menu(uid):
                 if offer["product"] == product:
                     rows.append(nav(f"{label} · {offer['days']} дн. · {offer['price']} ⭐",
                                     "order:"+offer["id"]))
-    rows.append(nav("‹ Standard", "sub_menu"))
+    rows.append([InlineKeyboardButton(text="‹ Standard", callback_data="sub_menu"),
+                 InlineKeyboardButton(text="Главное меню", callback_data="home")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
