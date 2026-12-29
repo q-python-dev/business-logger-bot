@@ -2,6 +2,7 @@
 
 import asyncio
 import vpn
+import friends
 import hashlib
 import hmac
 import json
@@ -139,12 +140,15 @@ def create_app(bot, core):
                 (uid,),
             ).fetchone()
             vpn_route = request.path in ("/api/vpn", "/api/vpn_free", "/api/vpn_link", "/api/vpn_invoice")
-            if uid != core.ADMIN_ID and not conn[0] and not core.get_sub(uid) and not (
+            public_tools = request.path in ("/api/plans", "/api/demo")
+            if not public_tools and uid != core.ADMIN_ID and not conn[0] and not core.get_sub(uid) and not (
                 vpn_route and vpn.enabled_for(core, uid)
             ):
                 raise web.HTTPForbidden(
                     text="Подключите бота через «Автоматизацию чатов» или оформите подписку в /subscribe."
                 )
+            if request.path == "/api/plans":
+                core.record_day(uid)
             request[uid_key] = uid
             request[conn_key] = conn
         return await handler(request)
@@ -257,8 +261,9 @@ def create_app(bot, core):
             partners = core.partner_labels()
             sources.extend(dict(label=label, url=prefix + key)
                            for key, label in core.partner_labels(active_only=True).items())
+            labels = {**core.SOURCES, **partners, "plans": "Планы с друзьями"}
             report = [
-                dict(label=partners.get(row["source"], core.SOURCES.get(row["source"], "Без метки")),
+                dict(label=labels.get(row["source"], "Без метки"),
                      commission=row["stars"] * core.PARTNER_PERCENT if row["source"] in partners else None,
                      starts=row["starts"], connected=row["connected"],
                      buyers=row["buyers"], stars=row["stars"])
@@ -290,6 +295,47 @@ def create_app(bot, core):
 
     attempts = {}
 
+    async def demo(request):
+        if await field(request, "edited") is not True:
+            raise web.HTTPBadRequest()
+        core.record_day(request[uid_key], "demo")
+        return web.json_response({"ok": True})
+
+    async def plans(request):
+        uid = request[uid_key]
+        if request.method == "GET":
+            owned = friends.owned(core.db, uid, int(time.time()))
+            return web.json_response(dict(
+                topics={key: item[0] for key, item in friends.TOPICS.items()},
+                polls=[dict(code=code, title=friends.TOPICS[key][0], closed=bool(closed))
+                       for code, key, closed in owned],
+            ))
+        payload = await field(request, "action")
+        if not isinstance(payload, str) or len(payload) > 40:
+            raise web.HTTPBadRequest()
+        verb, _, key = payload.partition(":")
+        if verb not in ("new", "show", "vote", "undo"):
+            raise web.HTTPBadRequest()
+        choice = None
+        if verb == "vote":
+            key, _, arg = key.partition(":")
+            if arg not in ("0", "1", "2", "3"):
+                raise web.HTTPBadRequest()
+            choice = int(arg)
+        username = (await bot.me()).username
+        now = int(time.time())
+        try:
+            if verb == "new":
+                key = friends.create(core.db, uid, key, now)
+                core.record_day(uid, "created")
+                verb = "show"
+            item = friends.view(core.db, uid, key, now, username, verb, choice)
+        except ValueError as exc:
+            raise web.HTTPConflict(text=str(exc)) from None
+        if verb == "vote":
+            core.record_day(uid, "voted")
+        return web.json_response(item)
+
     async def promo(request):
         uid = request[uid_key]
         code = await field(request, "code")
@@ -313,9 +359,7 @@ def create_app(bot, core):
         days = await field(request, "days")
         if type(days) is not int or days not in (0,7,30,90):
             raise web.HTTPBadRequest()
-        with core.db:
-            core.db.execute("""INSERT INTO journal_preferences(owner_id,keep_days) VALUES(?,?)
-                ON CONFLICT(owner_id) DO UPDATE SET keep_days=excluded.keep_days""", (uid, days))
+        core.set_retention(uid, days)
         return web.json_response(core.preferences(uid))
 
     async def reminders(request):
@@ -468,6 +512,9 @@ def create_app(bot, core):
             web.post("/api/vpn_link", vpn_link),
             web.post("/api/vpn_invoice", vpn_invoice),
             web.get("/api/me", me),
+            web.get("/api/plans", plans),
+            web.post("/api/plans", plans),
+            web.post("/api/demo", demo),
             web.post("/api/game/start", game_start),
             web.post("/api/game/action", game_action),
             web.get("/api/insights", insights),
