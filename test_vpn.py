@@ -24,13 +24,13 @@ class VPN(unittest.IsolatedAsyncioTestCase):
         with patch.object(m, "WEBAPP_URL", "https://example.org"):
             home = m.rich_home(21)
             rows = [r.buttons for r in home.blocks if r.type == "buttons"]
-            self.assertEqual([len(r) for r in rows], [1, 1, 2, 2, 2])
-            self.assertIn("3 дня бесплатно", rows[0][0].text)
+            self.assertEqual([len(r) for r in rows], [1, 2, 1, 2, 2, 2])
+            self.assertIn("3 дня бесплатно", rows[3][0].text)
             self.assertEqual(rows[0][0].style, "success")
-            self.assertEqual(rows[1][0].web_app.url, "https://example.org/app")
+            self.assertEqual(rows[2][0].web_app.url, "https://example.org/app")
             self.assertEqual([b.callback_data for r in rows for b in r],
-                             ["vpn_menu", None, "vpn_menu", "setup", "sub_menu",
-                              "invite", "journal", "full_help"])
+                             ["plans", "demo", "setup", None, "vpn_menu", "sub_menu",
+                              "invite", "privacy", "journal", "full_help"])
             inline = m.start_inline("Ultra_Modex_bot", 21).inline_keyboard
             self.assertEqual([[b.text for b in r] for r in rows],
                              [[b.text for b in r] for r in inline])

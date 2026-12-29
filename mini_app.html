@@ -387,6 +387,38 @@
       #vpnView .actions button[aria-pressed=true],#vpnGet,#vpnCopy,#vpnFree {background:linear-gradient(120deg,#375adb,#7946db);color:white}
       #vpnPrices button {display:flex;justify-content:space-between}
       #vpnBadge {color:#70e7c2}
+      #friendsCard {
+        position:relative; isolation:isolate; overflow:hidden; padding:20px;
+        background:radial-gradient(ellipse at 115% 0%, #6046ba, transparent 56%),linear-gradient(145deg,#262559,#18192f);
+        border-color:#ac9aff42
+      }
+      #friendsCard::before {
+        content:"";position:absolute;z-index:-1;top:-105px;right:-85px;width:210px;height:210px;
+        border:1px solid #fff2;border-radius:50%;box-shadow:0 0 0 22px #ffffff08,0 0 0 44px #ffffff06
+      }
+      #friendsCard .row small {font-size:11px;letter-spacing:1.55px;color:#a6f2de;font-weight:750}
+      .timePill {font-size:12px;padding:4px 10px;border-radius:30px;background:#06062766}
+      #friendsCard h2 {font-size:27px;line-height:1.14;letter-spacing:-.7px;margin:10px 0}
+      #pollIntro,#pollStats {white-space:pre-line;font-size:14px;color:#d0d2f3;margin:10px 0 14px}
+      #pollTopics {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+      #pollTopics button {background:#ffffff0e;flex-direction:column;align-items:flex-start;text-align:left;
+        padding:12px;font-size:14px;line-height:1.25;justify-content:flex-start}
+      #pollTopics button span {font-size:23px}
+      #pollOptions button,#myPolls button,#pollShare,#pollHome {width:100%;margin:7px 0}
+      #pollOptions button {background:linear-gradient(90deg,#7264d955 var(--pct),#ffffff0d var(--pct));text-align:left}
+      #pollOptions button[aria-pressed=true] {border-color:#9af7df;color:#a8ffe1}
+      #pollOptions button b {font-variant-numeric:tabular-nums}
+      #myPolls button {text-align:left;font-size:14px;background:#0a092d60}
+      #myPolls h3 {font-size:14px;margin:18px 0 8px}
+      #friendsCard #pollShare {background:#98f2d4;color:#082526;justify-content:center}
+      #friendsCard #pollHome {background:transparent;justify-content:center;border:none;color:#c5caff}
+      #friendsCard details,#demo details {font-size:13px;color:#c7cce3;line-height:1.5}
+      #friendsCard summary,#demo summary {cursor:pointer;padding:12px 0 0;font-weight:600}
+      #demo .bubble {background:#273454}
+      #demo del {color:#ffd7cf}
+      #demo ins {color:#98f2d4;text-decoration:none}
+      @media(max-width:390px){#switcher button{font-size:11px;letter-spacing:-.3px}}
+      @media(max-width:350px){#friendsCard{padding:14px}#pollTopics button{font-size:13px;padding:10px}}
     </style>
   </head>
   <body>
@@ -407,6 +439,43 @@
         <button id="close">Закрыть</button>
       </header>
       <div id="notice" role="status">Загружаем данные…</div>
+      <section id="friendsCard" hidden aria-labelledby="pollTitle">
+        <div class="row"><small>ПЛАНЫ С ДРУЗЬЯМИ</small><span class="timePill">24 часа</span></div>
+        <h2 id="pollTitle">Что решаем?</h2>
+        <div id="pollIntro">Выбери вопрос и отправь ссылку в чат. Доступ к переписке не нужен.</div>
+        <div id="pollTopics"></div>
+        <div id="myPolls"></div>
+        <div id="pollBody" hidden>
+          <div id="pollOptions"></div>
+          <div id="pollStats" role="status"></div>
+          <button id="pollShare">Поделиться в Telegram</button>
+          <div class="actions"><button id="pollRefresh">Обновить</button><button id="pollUndo">Убрать голос</button></div>
+          <button id="pollHome">‹ Все вопросы</button>
+        </div>
+        <details><summary>Кто увидит ответы?</summary>
+          По ссылке видны только итоги. Любой, у кого есть ссылка, может проголосовать.
+          Бот хранит ID автора, ID участников и их выбор до очистки после 24 часов.
+          Чтобы завершить раньше, открой /plans в боте.
+        </details>
+      </section>
+      <section id="demo" hidden>
+        <small>ДЕМО · ВЫМЫШЛЕННЫЙ ЧАТ</small>
+        <h2>Во сколько у кино?</h2>
+        <div class="bubble" id="sample">🍿 Саша · Встречаемся в 18:00</div>
+        <div aria-live="polite">
+          <div id="diff" hidden><b>Время изменилось</b><br>Было <del>18:00</del> · Стало <ins>19:00</ins></div>
+        </div>
+        <button id="tryEdit">Перенести встречу на час</button>
+        <details><summary>Как работает журнал</summary>
+          <p>Показывает правки и удаления с момента подключения. Согласуй это с собеседниками.
+          В /privacy можно заранее выбрать срок хранения.</p>
+          <ol>
+            <li>Открой настройки Telegram → «Автоматизация чатов».</li>
+            <li>Добавь @Ultra_Modex_bot и выбери нужные чаты.</li>
+            <li>Вернись сюда и нажми «Обновить статус».</li>
+          </ol>
+        </details>
+      </section>
       <section id="vpnView" hidden>
         <div class="row"><small>POLAND · 01</small><b id="vpnBadge"></b></div>
         <h2>🌐 Ultra Modex VPN</h2>
@@ -432,28 +501,12 @@
         </div>
         <button id="vpnRefresh">↻ Проверить статус</button>
       </section>
-      <section id="demo" hidden>
-        <small>Демо · вымышленный чат</small>
-        <h2>Что увидит бот?</h2>
-        <div class="bubble" id="sample">Жду макет в пятницу</div>
-        <div aria-live="polite">
-          <div id="diff" hidden><b>Сообщение изменено</b><br>Было — в пятницу<br>Стало — в четверг</div>
-        </div>
-        <button id="tryEdit">Изменить срок в примере</button>
-        <h3>Как подключить журнал</h3>
-        <ol>
-          <li>Откройте настройки Telegram → «Изменить» → «Автоматизация чатов».</li>
-          <li>Добавьте <strong>@Ultra_Modex_bot</strong> и выберите чаты с согласия собеседников.</li>
-          <li>Вернитесь сюда и нажмите «Обновить статус».</li>
-        </ol>
-        <small>Журнал работает с момента подключения. Старые правки он не восстановит.</small>
-      </section>
       <div id="content" hidden>
         <nav id="switcher" aria-label="Разделы">
           <button data-icon="◈" id="homeTab" aria-pressed="true">Обзор</button>
           <button data-icon="◎" id="vpnTab" hidden aria-pressed="false">VPN</button>
           <button data-icon="▥" id="activityTab" aria-pressed="false">Журнал</button>
-          <button data-icon="↗" id="growthTab" aria-pressed="false">Друзья</button>
+          <button data-icon="✦" id="growthTab" aria-pressed="false">Друзья</button>
           <button data-icon="⚙" id="settingsTab" aria-pressed="false">Настройки</button>
         </nav>
         <section id="growth" hidden>
@@ -492,7 +545,7 @@
                 <div><b id="buyers"></b><small>Покупатели</small></div>
               </div>
               <div id="report"></div>
-              <a id="visitSite" style="color:var(--accent);display:block;margin:14px 0" target="_blank" rel="noopener" hidden>Открыть сайт ↗</a>
+              <a id="visitSite" style="color:var(--accent);display:block;margin:14px 0" target="_blank" rel="noopener" hidden>Открыть сайт</a>
               <label for="channel">Площадка для размещения</label>
               <select id="channel"></select>
             </div>
@@ -576,7 +629,10 @@
           <button id="activate">Активировать</button>
         </section>
         <section><h2>История бонусов</h2><small>Последние 50 начислений</small><div id="history"></div></section>
-        <section><h2>Срок хранения журнала</h2>
+        <section><h2>Приватность и срок хранения</h2>
+          <small>В журнал попадают тексты, данные отправителей, время, ID чатов и сообщений, доступные вложения.
+          Они нужны для уведомлений о правках и удалениях. Без автоочистки записи остаются до ручного удаления.
+          Команда /privacy в боте открывает очистку журнала и описание данных.</small>
           <small>Возраст сообщения считается с момента отправки. Проверка каждые 15 минут.</small>
           <select id="keep" aria-label="Срок хранения"><option value="0">Без автоочистки</option><option value="7">7 дней</option><option value="30">30 дней</option><option value="90">90 дней</option></select>
           <div id="consent" hidden><p id="warning"></p><div class="actions"><button id="cancel">Отмена</button><button id="confirm">Подтвердить</button></div></div>
@@ -851,7 +907,7 @@
       function disable(value) {
         busy = value;
         for (const node of document.querySelectorAll("button:not(#close)"))
-          node.disabled = value;
+          node.disabled = value || node.dataset.locked === "true";
         el("toggle").disabled = value || !state?.can_toggle;
       }
       async function run(fn) {
@@ -870,8 +926,77 @@
           disable(false);
         }
       }
+      const pollIcons = {fun:"🎮",movie:"🍿",when:"📅",power:"⚡"};
+      function pollButton(parent, text, action) {
+        const button = document.createElement("button");
+        button.textContent = text;
+        button.onclick = () => run(action);
+        parent.append(button);
+        return button;
+      }
+      async function listPolls() {
+        const data = await api("plans");
+        const topics = el("pollTopics"), mine = el("myPolls");
+        topics.replaceChildren();
+        mine.replaceChildren();
+        el("pollTitle").textContent = "Что решаем?";
+        for (const [key, title] of Object.entries(data.topics)) {
+          const btn = pollButton(topics, title, () => pollAction("new:" + key));
+          const icon = document.createElement("span");
+          icon.textContent = pollIcons[key];
+          icon.setAttribute("aria-hidden", "true");
+          btn.prepend(icon);
+        }
+        if (data.polls.length) {
+          const h = document.createElement("h3");
+          h.textContent = "Мои опросы · " + data.polls.length + " из 3 за сутки";
+          mine.append(h);
+        }
+        for (const poll of data.polls) {
+          const title = poll.title + " · " + poll.code.slice(0,4) + (poll.closed ? " · Итоги" : "");
+          pollButton(mine, title, () => pollAction("show:" + poll.code));
+        }
+        el("friendsCard").hidden = false;
+        el("pollBody").hidden = true;
+        mine.hidden = topics.hidden = el("pollIntro").hidden = false;
+      }
+      async function pollAction(action) {
+        const data = await api("plans", {action});
+        el("pollTitle").textContent = data.question;
+        el("pollBody").hidden = false;
+        el("myPolls").hidden = el("pollTopics").hidden = el("pollIntro").hidden = true;
+        const answers = el("pollOptions");
+        answers.replaceChildren();
+        const n = data.counts.reduce((x,y) => x+y,0);
+        data.answers.forEach((text, i) => {
+          const btn = pollButton(answers, text, () => pollAction("vote:" + data.code + ":" + i));
+          const score = document.createElement("b");
+          score.textContent = (data.mine === i ? "✓ " : "") + data.counts[i];
+          btn.append(score);
+          btn.style.setProperty("--pct", (100 * data.counts[i] / (n || 1)) + "%");
+          btn.setAttribute("aria-pressed", String(data.mine === i));
+          if (data.closed) {
+            btn.dataset.locked = "true";
+            btn.disabled = true;
+            btn.onclick = null;
+          }
+        });
+        el("pollStats").textContent = (data.result ? data.result + "\n" : "") +
+          "Голосов — " + n + " · " + (data.closed ? "Завершён" :
+          "до " + new Date(data.expires*1000).toLocaleString("ru-RU",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}));
+        el("pollShare").hidden = el("pollRefresh").hidden = data.closed;
+        el("pollShare").onclick = () => {
+          if(tg?.isVersionAtLeast?.("6.1")) tg.openTelegramLink(data.share);
+          else window.location.href = data.share;
+        };
+        el("pollRefresh").onclick = () => run(() => pollAction("show:" + data.code));
+        el("pollUndo").hidden = data.mine === null || data.closed;
+        el("pollUndo").onclick = () => run(() => pollAction("undo:" + data.code));
+      }
+      el("pollHome").onclick = () => run(listPolls);
       let insight, period = 7;
       function selectTab(tab) {
+        el("friendsCard").hidden = tab !== "overview" || !el("pollTopics").childElementCount;
         for (const [view, id] of Object.entries({overview:"home",vpnView:"vpn",growth:"growth",activity:"activity",settings:"settings"})){
           el(view).hidden = tab !== view;
           el(id+"Tab").setAttribute("aria-pressed",tab===view);
@@ -1011,8 +1136,9 @@
       el("tryEdit").onclick = () => {
         const edited = el("diff").hidden;
         el("diff").hidden = !edited;
-        el("sample").textContent = edited ? "Жду макет в четверг" : "Жду макет в пятницу";
-        el("tryEdit").textContent = edited ? "Вернуть исходное сообщение" : "Изменить срок в примере";
+        el("sample").textContent = "🍿 Саша · Встречаемся в " + (edited ? "19:00" : "18:00");
+        if (edited) api("demo", {edited:true}).catch(() => {});
+        el("tryEdit").textContent = edited ? "Вернуть исходное сообщение" : "Перенести встречу на час";
       };
       el("homeTab").onclick = () => { selectTab("overview"); notice(""); };
       el("growthTab").onclick = () => run(showGrowth);
@@ -1146,7 +1272,7 @@
         el("vpnKey").value="";
         el("vpnData").hidden=true;
         el("vpnTab").hidden=!v;
-        el("switcher").style.gridTemplateColumns=v?"repeat(5,1fr)":"";
+        el("switcher").style.gridTemplateColumns=v?"1fr .8fr 1fr 1fr 1.3fr":"";
         if(!v){el("vpnView").hidden=true;return}
         el("vpnBadge").textContent=v.pending?"Настраиваем":v.admin?"Админ":v.active?"Активен":"Не активен";
         el("vpnEnd").textContent=(v.admin?"Админ-доступ":v.expires?(v.active?"До ":"Истёк ")+new Date(v.expires*1000).toLocaleString("ru-RU"):"Без подключения чатов")+" · до 3 устройств";
@@ -1176,6 +1302,10 @@
         catch{input.focus();input.select();notice("Скопируйте выделенную ссылку")}
       };
       async function refresh() {
+        try {
+          await listPolls();
+          if (state && el("overview").hidden) el("friendsCard").hidden = true;
+        } catch { el("friendsCard").hidden = true; }
         try{await vpnLoad()}catch{el("vpnTab").hidden=true}
         if(vpnState&&el("content").hidden) el("vpnView").hidden=false;
         const s = (state = await api("me"));

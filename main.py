@@ -1,5 +1,7 @@
 import asyncio
 import vpn
+import friends
+import pulse
 import html
 import os
 import re
@@ -123,6 +125,8 @@ def migrate_db():
     with db:
         db.execute("BEGIN IMMEDIATE")
         vpn.migrate(db)
+        friends.migrate(db)
+        pulse.migrate(db, int(time.time()))
         for table, columns in {
             "connections": {
                 "log_own": "INTEGER DEFAULT 0",
@@ -711,7 +715,7 @@ def make_instruction_card(out_path: str, bot_username: str):
 
     label(480, 63, "Подключение Ultra Modex", 44, "white", 850)
     steps = [
-        ("profile", "Откройте профиль", "Нажмите «Изменить»"),
+        ("profile", "Откройте Telegram", "Перейдите в настройки"),
         ("chats", "Найдите раздел", "«Автоматизация чатов»"),
         ("bot", f"@{bot_username}", "Добавьте бота и выберите чаты"),
     ]
@@ -731,8 +735,8 @@ def make_instruction_card(out_path: str, bot_username: str):
         label(478, cy + 25, desc, 28, "#475569", 536)
     d.rounded_rectangle((40, 732, 920, 878), 24, fill="#ffe28a")
     if font_ok:
-        label(480, 782, "Одноразовое медиа? Ответьте до открытия.", 33, width=834)
-        label(480, 831, "Нужна подписка и доступ к файлу в Telegram.", 26, width=830)
+        label(480, 782, "Выбирайте чаты с согласия собеседников.", 33, width=834)
+        label(480, 831, "Срок хранения и очистка доступны в /privacy.", 26, width=830)
     else:
         draw_centered_text(
             d, 480, 800, "/help", ImageFont.load_default(size=44), "#111111"
@@ -741,7 +745,7 @@ def make_instruction_card(out_path: str, bot_username: str):
 
 
 def ensure_card(bot_username: str) -> str | None:
-    p = Path(CARDS_DIR) / "instruction_v5.png"
+    p = Path(CARDS_DIR) / "instruction_v6.png"
     try:
         if (
             not p.is_file()
@@ -808,7 +812,7 @@ def copy_username_button(bot_username):
 
 
 def start_inline(bot_username: str, owner_id=None):
-    if vpn.ENABLED and owner_id and owner_id > 0:
+    if owner_id and owner_id > 0:
         return InlineKeyboardMarkup(inline_keyboard=home_rows(owner_id))
     copy_btn = copy_username_button(bot_username)
     return InlineKeyboardMarkup(
@@ -840,14 +844,14 @@ def skip_inline():
 
 def menu_inline(owner_id: int):
     log_own = get_log_own(owner_id)
-    toggle_label = f"⚙️ Логировать мои действия: {'ВКЛ' if log_own else 'ВЫКЛ'}"
+    toggle_label = f"⚙️ Учитывать мои правки и удаления: {'ВКЛ' if log_own else 'ВЫКЛ'}"
     sub = has_active_sub(owner_id)
     sub_label = "💎 Подписка: активна" if sub else "💎 Подписка: нет"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="📊 Статус", callback_data="menu_status"),
-                InlineKeyboardButton(text="🕘 Последние логи", callback_data="menu_last"),
+                InlineKeyboardButton(text="🕘 События", callback_data="menu_last"),
             ],
             [InlineKeyboardButton(text=toggle_label, callback_data="toggle_log_own")],
             [InlineKeyboardButton(text=sub_label, callback_data="sub_menu")],
@@ -857,8 +861,9 @@ def menu_inline(owner_id: int):
                 InlineKeyboardButton(text="📖 Инструкция", callback_data="full_help"),
                 support_button(),
             ],
+            nav("🔐 Приватность", "privacy"),
             nav("🔔 Напоминания", "reminders"),
-            [InlineKeyboardButton(text="🧹 Очистить базу", callback_data="menu_clear")],
+            [InlineKeyboardButton(text="🧹 Очистить журнал", callback_data="menu_clear")],
             nav("‹ Главное меню", "home"),
         ]
     )
@@ -1005,40 +1010,32 @@ async def send_card(bot, chat_id, username, caption, kb):
     return await bot.send_message(chat_id, caption, parse_mode="HTML", reply_markup=kb)
 
 
-HOME = (
-    "<b>Ultra Modex · Главное меню</b>\n\n"
-    "Я сообщу, если в подключённом чате изменят или удалят сообщение.\n\n"
-    "Для подключения откройте <b>«Инструкцию»</b>. Ведите журнал с согласия собеседников."
-)
-
-
 def nav(label, action):
     return [InlineKeyboardButton(text=label, callback_data=action)]
 
 
 def home_rows(uid):
-    if vpn.ENABLED and uid and uid > 0:
+    if not uid or uid <= 0:
+        return [nav("💬 Помощь", "full_help")]
+    active = connected(uid)
+    journal_btn = InlineKeyboardButton(text="📝 Журнал", callback_data="menu_last" if active else "setup")
+    rows = [
+        nav("🎲 Планы с друзьями", "plans"),
+        [InlineKeyboardButton(text="🎬 Демо", callback_data="demo"), journal_btn],
+        *app_rows(),
+    ]
+    if vpn.ENABLED:
         info = vpn.status(sys.modules[__name__], uid)
-        trial = [nav("🎁 VPN · 3 дня бесплатно", "vpn_menu")] if info["free_available"] else []
-        return [
-            *trial,
-            *app_rows(),
-            [InlineKeyboardButton(text="🌐 Мой VPN", callback_data="vpn_menu"),
-             InlineKeyboardButton(text="📝 Журнал", callback_data="menu_last" if connected(uid) else "setup")],
-            [InlineKeyboardButton(text="💎 Подписка", callback_data="sub_menu"),
-             InlineKeyboardButton(text="🎁 Пригласить друга", callback_data="invite")],
-            [InlineKeyboardButton(text="⚙️ Настройки", callback_data="journal"),
-             InlineKeyboardButton(text="💬 Помощь", callback_data="full_help")],
-        ]
-
-    primary = app_rows("Открыть приложение") or [nav("Последние события", "menu_last")]
-    return [
-        *primary,
-        [InlineKeyboardButton(text="🔗 Подключение", callback_data="setup"),
-         InlineKeyboardButton(text="💎 Подписка", callback_data="sub_menu")],
-        [InlineKeyboardButton(text="🎁 Пригласить друга", callback_data="invite"),
+        vpn_label = "VPN · 3 дня бесплатно" if info["free_available"] else "🌐 Мой VPN"
+        rows.append([InlineKeyboardButton(text=vpn_label, callback_data="vpn_menu"),
+                     InlineKeyboardButton(text="💎 Подписка", callback_data="sub_menu")])
+    else:
+        rows.append(nav("💎 Подписка", "sub_menu"))
+    return rows + [
+        [InlineKeyboardButton(text="🎁 Пригласить", callback_data="invite"),
+         InlineKeyboardButton(text="🔐 Приватность", callback_data="privacy")],
+        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="journal"),
          InlineKeyboardButton(text="💬 Помощь", callback_data="full_help")],
-        nav("⚙️ Настройки", "journal"),
     ]
 
 
@@ -1075,12 +1072,7 @@ def rich_panel(text, rows, banner=None, *, main_menu=False):
 
 
 def rich_home(uid, banner=None):
-    if vpn.ENABLED and uid > 0:
-        return rich_panel(welcome_caption(uid), home_rows(uid), banner, main_menu=True)
-    detail = ("🟢 Подключено. Журнал доступен в настройках."
-              if connected(uid) else "Чтобы начать, подключи бота к чатам.")
-    return rich_panel("<b>👋 Главное меню</b>\n\n" + detail, home_rows(uid),
-                      banner, main_menu=True)
+    return rich_panel(welcome_caption(uid), home_rows(uid), banner, main_menu=True)
 
 
 def current_banner(message):
@@ -1130,14 +1122,11 @@ def connected(uid):
 
 
 def welcome_caption(uid):
-    if vpn.ENABLED and uid > 0:
-        detail = ("🟢 Журнал подключён. Последние события — в разделе «Журнал»."
-                  if connected(uid) else "Чтобы подключить чаты, открой «Журнал».")
-        return "<b>👋 Ultra Modex · Главное меню</b>\n\nVPN работает без подключения чатов. " + detail
-    if connected(uid):
-        return "<b>Ultra Modex</b> · 🟢 Подключено\n\nОткройте журнал, чтобы проверить последние события и настройки."
-    return HOME.replace("Для подключения откройте <b>«Инструкцию»</b>.",
-                        "Шаг 1 из 3 · Бот запущен. Нажмите <b>«Подключить бота»</b>.")
+    status = ("🟢 Подключено · события в «Журнале»." if connected(uid) else
+              "Журнал отключён. Посмотреть пример можно в «Демо».")
+    intro = ("<b>Ultra Modex</b>\n\nКино, прогулка или катка? Создай опрос и скинь ссылку друзьям. "
+             "Доступ к чатам не нужен.")
+    return intro + "\n\n" + status
 
 
 @dp.callback_query(F.data.in_({"setup", "setup_check"}))
@@ -1147,20 +1136,21 @@ async def setup_panel(cb: CallbackQuery, bot: Bot):
     await cb.answer("Подключение активно" if active else
                     "Подключение ещё не получено" if cb.data == "setup_check" else None)
     if active:
-        return await panel(cb, "<b>✅ 3 из 3 · Подключение активно</b>\n\n"
+        return await panel(cb, "<b>✅ Подключение активно</b>\n\n"
                            "Проверьте журнал на тестовом сообщении в выбранном чате.",
                            InlineKeyboardMarkup(inline_keyboard=[nav("📊 Открыть журнал", "journal")]))
     mark_funnel(uid, "guide")
     name = (await bot.me()).username
     copy_row = [copy_username_button(name)]
-    await panel(cb, f"<b>Шаг 2 из 3 · Подключите чаты</b>\n\n"
-                f"✅ Бот запущен\n"
+    await panel(cb, f"<b>Подключение журнала</b>\n\n"
+                f"✅ Бот запущен\n{retention_note(uid)}\n"
                 f"1. Скопируйте <code>@{name}</code>.\n"
                 "2. В настройках Telegram откройте «Автоматизация чатов» и добавьте бота.\n"
                 "3. Выберите чаты с согласия собеседников и сохраните настройки.\n\n"
                 "Вернитесь сюда и нажмите «Проверить подключение».",
                 InlineKeyboardMarkup(inline_keyboard=[copy_row, nav("🔄 Проверить подключение", "setup_check"),
-                    nav("📖 Инструкция", "full_help"), nav("🔔 Напоминания", "reminders"), [support_button()]]))
+                    nav("🔐 Срок хранения", "privacy"), nav("📖 Инструкция", "full_help"),
+                    nav("🔔 Напоминания", "reminders"), [support_button()]]))
 
 
 @dp.callback_query(F.data == "home")
@@ -1230,6 +1220,9 @@ SOURCES = {
     "partner03": "Партнёр 03", "radar": "Product Radar",
     "catalog": "Каталоги", "site": "Сайт",
     "direct": "Без метки",
+    "botdeck": "BotDeck", "tlgbot": "TlgBot", "itservices": "ИТ-сервисы",
+    "vk": "ВКонтакте", "site_demo": "Сайт · пример", "site_plans": "Сайт · планы",
+    **{f"clip{i:02d}": f"Ролик {i:02d}" for i in range(1, 11)},
 }
 
 
@@ -1238,6 +1231,10 @@ def track_first_start(uid, text):
         return
     args = (text or "").split()
     source = args[1] if len(args) == 2 and args[1] in SOURCES else "direct"
+    if len(args) == 2 and re.fullmatch(r"plan_[A-Za-z0-9_-]{22}", args[1]):
+        poll = friends.available(db, args[1][5:], int(time.time()))
+        if poll and poll["creator"] != uid:
+            source = "plans"
     if len(args) == 2 and args[1].startswith("p_"):
         partner = db.execute("SELECT owner_id FROM partners WHERE source=? AND enabled=1",
                              (args[1],)).fetchone()
@@ -1513,6 +1510,7 @@ async def cmd_traffic(msg: Message, bot: Bot):
         return
     lines = ["📊 С установки обновления", "Старты / подключились / покупатели / ⭐"]
     labels = {**SOURCES, **partner_labels()}
+    labels["plans"] = "Планы с друзьями"
     for row in acquisition_report():
         lines.append(f"{labels.get(row['source'], 'Без метки')} — {row['starts']} / {row['connected']} / {row['buyers']} / {row['stars']}")
     if len(lines) == 2:
@@ -1632,6 +1630,231 @@ async def claim_gift(cb: CallbackQuery):
     await cb.message.edit_text(f"🎁 Подписка до {expiry:%d.%m.%Y %H:%M}. Открой /menu.")
 
 
+def record_day(uid, event="visit"):
+    pulse.mark(db, ADMIN_ID, uid, event, int(time.time()))
+
+
+async def product_visit(handler, event, data):
+    # Only intentional interactions with the bot, never business messages.
+    msg = event.message if isinstance(event, CallbackQuery) else event
+    if msg and msg.chat.type == "private" and event.from_user:
+        record_day(event.from_user.id)
+    return await handler(event, data)
+
+
+dp.message.middleware(product_visit)
+dp.callback_query.middleware(product_visit)
+
+
+def daily_text(day):
+    private_labels = {key: "Партнёрская ссылка" for key in partner_labels()}
+    private_labels["plans"] = "Планы с друзьями"
+    return pulse.report(db, ADMIN_ID, day, {**SOURCES, **private_labels})
+
+
+@dp.message(Command("daily"))
+async def cmd_daily(msg: Message):
+    if not ADMIN_ID or msg.from_user.id != ADMIN_ID or msg.chat.type != "private":
+        return
+    args = msg.text.split()[1:]
+    if args in (["on"], ["off"]):
+        with db:
+            db.execute("UPDATE daily_config SET enabled=? WHERE id=1", (int(args == ["on"]),))
+    elif args and args != ["yesterday"]:
+        return await msg.answer("/daily · /daily yesterday · /daily on · /daily off")
+    day = pulse.midnight(time.time())
+    if args == ["yesterday"]:
+        day -= pulse.DAY
+    await msg.answer(daily_text(day))
+
+
+async def daily_delivery(bot, now):
+    if not ADMIN_ID:
+        return
+    today = pulse.midnight(now)
+    enabled, last, since = db.execute("SELECT enabled,last_sent,since FROM daily_config WHERE id=1").fetchone()
+    if not enabled or now < today + 36000 or since >= today or last >= today:
+        return
+    await bot.send_message(ADMIN_ID, daily_text(today - pulse.DAY))
+    with db:
+        db.execute("UPDATE daily_config SET last_sent=? WHERE id=1", (today,))
+
+
+def kb_rows(rows):
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def plans_view(uid):
+    rows = [nav(title, "newplan:" + key) for key, (title, _) in friends.TOPICS.items()]
+    for code, topic, closed in friends.owned(db, uid, int(time.time())):
+        label = "Итоги" if closed else "Мой опрос"
+        rows.append(nav(f"{label} · {friends.TOPICS[topic][0]} · {code[:4]}", "plan:" + code))
+    rows.append(nav("‹ Главное меню", "home"))
+    return ("<b>🎲 Планы с друзьями</b>\n\nВыбери вопрос и отправь ссылку в чат. "
+            "Голосовать может любой, у кого есть ссылка. Имена в результатах скрыты.\n\n"
+            "Опрос действует 24 часа. До трёх новых опросов за сутки. Чаты подключать не нужно.",
+            kb_rows(rows))
+
+
+def poll_view(item):
+    code = item["code"]
+    total = sum(item["counts"])
+    end = datetime.fromtimestamp(item["expires"], pulse.MSK)
+    lines = ["<b>" + item["question"] + "</b>", f"Голосов — {total} · до {end:%d.%m %H:%M} МСК"]
+    if item["result"]:
+        lines.append(item["result"])
+    rows = []
+    for index, (label, count) in enumerate(zip(item["answers"], item["counts"])):
+        marked = "✓ " if item["mine"] == index else ""
+        if item["closed"]:
+            lines.append(f"{marked}{label} — {count}")
+        else:
+            rows.append(nav(f"{marked}{label}  ·  {count}", f"vote:{code}:{index}"))
+    if item["closed"]:
+        lines.insert(1, "Голосование завершено")
+    else:
+        lines.append("Имена скрыты. Для подсчёта бот хранит твой ID и выбор до очистки опроса через сутки.")
+        if item["mine"] is not None:
+            rows.append(nav("Убрать мой голос", "undo:" + code))
+        rows.append([InlineKeyboardButton(text="↗ В чат с друзьями", url=item["share"])])
+        rows.append(nav("↻ Обновить результат", "plan:" + code))
+        if item["owner"]:
+            rows.append(nav("Завершить голосование", "finish:" + code))
+    rows.extend([nav("🎲 Мои планы", "plans"), nav("‹ Главное меню", "home")])
+    return "\n\n".join(lines), kb_rows(rows)
+
+
+@dp.message(Command("plans"))
+async def cmd_plans(msg: Message):
+    text, kb = plans_view(msg.from_user.id)
+    await msg.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+async def open_plan(msg, bot, code):
+    uid = msg.from_user.id
+    try:
+        item = friends.view(db, uid, code, int(time.time()), (await bot.me()).username)
+    except ValueError as exc:
+        return await msg.answer(str(exc), reply_markup=kb_rows([nav("Мои планы", "plans"),
+                                                               nav("Главное меню", "home")]))
+    if not item["owner"]:
+        record_day(uid, "joined")
+    text, kb = poll_view(item)
+    return await msg.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "plans")
+async def show_plans(cb: CallbackQuery):
+    await acknowledge_navigation(cb)
+    await panel(cb, *plans_view(cb.from_user.id), back=None)
+
+
+@dp.callback_query(F.data.regexp(r"^(newplan|plan|vote|undo|finish|close):"))
+async def plan_callback(cb: CallbackQuery, bot: Bot):
+    uid = cb.from_user.id
+    action, key, *args = cb.data.split(":")
+    now = int(time.time())
+    username = (await bot.me()).username
+    try:
+        if action == "newplan":
+            key = friends.create(db, uid, key, now)
+            record_day(uid, "created")
+        if action == "vote" and (len(args) != 1 or args[0] not in ("0", "1", "2", "3")):
+            raise ValueError("Такого варианта нет.")
+        item = friends.view(db, uid, key, now, username,
+                            action if action in ("vote", "undo", "close") else "show",
+                            int(args[0]) if action == "vote" else None)
+        if action == "finish" and item["owner"] and not item["closed"]:
+            await acknowledge_navigation(cb)
+            return await panel(cb, "Завершить голосование? Менять ответы больше не получится.",
+                               kb_rows([nav("Да, завершить", "close:" + key),
+                                        nav("Вернуться", "plan:" + key)]), back=None)
+        if action == "vote":
+            record_day(uid, "voted")
+    except ValueError as exc:
+        return await cb.answer(str(exc), show_alert=True)
+    await acknowledge_navigation(cb)
+    await panel(cb, *poll_view(item), back=None)
+
+
+def demo_view(edited):
+    text = "<b>Демо · вымышленный чат</b>\n\n"
+    if edited:
+        text += ("✏️ Время поменялось\nБыло — «У кино в 18:00»\nСтало — «У кино в 19:00»\n\n"
+                 "Так журнал показывает правку в заранее подключённом чате.")
+    else:
+        text += "🍿 Саша\n«У кино в 18:00»\n\nНажми кнопку, чтобы Саша перенёс встречу на час."
+    return text, kb_rows([nav("Ещё раз", "demo") if edited else nav("Перенести встречу", "demo_edit"),
+                          nav("🔐 Что сохраняется", "privacy"), nav("‹ Главное меню", "home")])
+
+
+@dp.callback_query(F.data.in_({"demo", "demo_edit"}))
+async def show_demo(cb: CallbackQuery):
+    await acknowledge_navigation(cb)
+    edited = cb.data == "demo_edit"
+    if edited:
+        record_day(cb.from_user.id, "demo")
+    await panel(cb, *demo_view(edited), back=None)
+
+
+def retention_note(uid):
+    days = preferences(uid)["keep_days"]
+    return f"Автоочистка журнала через {days} дн." if days else "Автоочистка журнала выключена."
+
+
+def privacy_view(uid):
+    text = ("<b>🔐 Приватность</b>\n\n"
+            "Планы и демо работают без доступа к переписке. Для опроса сохраняются ID автора, "
+            "ID участников и их ответы. Имена не показываются. Через сутки опрос недоступен, "
+            "записи удаляются при ближайшей проверке.\n\n"
+            "Журнал хранит тексты, данные отправителей, время, ID чатов и сообщений и доступные вложения "
+            "для уведомлений о правках и удалениях. Выбирай только чаты с согласием собеседников. "
+            "Отключить доступ можно в настройках Telegram → Автоматизация чатов.\n\n"
+            + retention_note(uid) + " Без неё записи остаются до ручной очистки. "
+            "Проверка каждые 15 минут. Очистка не удаляет уже доставленные в Telegram сообщения.\n\n"
+            "В счётчиках действий за последние 8 дней хранятся ID, день и тип действия без переписки. "
+            "Первый запуск и источник учитываются отдельно.")
+    rows = [[InlineKeyboardButton(text=f"{d} дн.", callback_data=f"retain:{d}") for d in (7, 30, 90)],
+            nav("Выключить автоочистку", "retain:0"), nav("🧹 Очистить журнал", "menu_clear"),
+            nav("‹ Главное меню", "home")]
+    return text, kb_rows(rows)
+
+
+@dp.message(Command("privacy"))
+async def cmd_privacy(msg: Message):
+    text, kb = privacy_view(msg.from_user.id)
+    await msg.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+@dp.callback_query(F.data == "privacy")
+async def show_privacy(cb: CallbackQuery):
+    await acknowledge_navigation(cb)
+    await panel(cb, *privacy_view(cb.from_user.id), back=None)
+
+
+def set_retention(uid, days):
+    if type(days) is not int or days not in (0, 7, 30, 90):
+        raise ValueError("Некорректный срок")
+    with db:
+        db.execute("""INSERT INTO journal_preferences(owner_id,keep_days) VALUES(?,?)
+            ON CONFLICT(owner_id) DO UPDATE SET keep_days=excluded.keep_days""", (uid, days))
+
+
+@dp.callback_query(F.data.regexp(r"^(retain|keep):(0|7|30|90)$"))
+async def change_retention(cb: CallbackQuery):
+    uid = cb.from_user.id
+    action, arg = cb.data.split(":")
+    days = int(arg)
+    await acknowledge_navigation(cb)
+    if action == "retain":
+        warning = (f"Записи журнала и файлы старше {days} дн. будут удаляться "
+                   "безвозвратно. Продолжить?" if days else "Выключить автоочистку? Удалённое не восстановится.")
+        return await panel(cb, warning, kb_rows([nav("Подтвердить", f"keep:{days}"),
+                                                nav("Отменить", "privacy")]), back=None)
+    set_retention(uid, days)
+    await panel(cb, *privacy_view(uid), back=None)
+
+
 @dp.message(Command("start"))
 async def cmd_start(msg: Message, bot: Bot):
     try:
@@ -1640,6 +1863,13 @@ async def cmd_start(msg: Message, bot: Bot):
     except sqlite3.Error as exc:
         print("Attribution unavailable", type(exc).__name__)
     args = (msg.text or "").split()
+    if len(args) == 2 and args[1].startswith("plan_"):
+        return await open_plan(msg, bot, args[1][5:])
+    if len(args) == 2 and (args[1] == "site_plans" or re.fullmatch(r"clip(?:0[1-9]|10)", args[1])):
+        return await cmd_plans(msg)
+    if len(args) == 2 and args[1] == "site_demo":
+        text, kb = demo_view(False)
+        return await msg.answer(text, reply_markup=kb, parse_mode="HTML")
     if len(args) == 2 and args[1].startswith("gift_"):
         code = args[1][5:]
         gift = db.execute("SELECT buyer,plan FROM gifts WHERE code=? AND recipient IS NULL", (code,)).fetchone()
@@ -1658,7 +1888,7 @@ async def cmd_start(msg: Message, bot: Bot):
 @dp.callback_query(F.data == "welcome")
 async def replay(cb: CallbackQuery, bot: Bot):
     await cb.answer()
-    await panel(cb, USP + "\n\nПодключите нужные чаты через «Автоматизацию чатов». Изменения и удаления появятся здесь отдельными уведомлениями.\n\n💎 Для одноразового медиа ответьте на него до открытия. Нужна подписка и согласие собеседника. Защищённые файлы пропускаются.", InlineKeyboardMarkup(inline_keyboard=[nav("📖 Инструкция", "full_help")]))
+    await panel(cb, *demo_view(False), back=None)
 
 
 @dp.callback_query(F.data == "copy_username")
@@ -1676,10 +1906,14 @@ async def cmd_help(msg: Message, bot: Bot):
 
 def instructions(username):
     return (
-        USP
-        + f"\n\n1. Профиль → Изменить → Автоматизация чатов.\n2. Добавьте <code>@{username}</code> и выберите чаты.\n3. Проверьте подключение в /menu → Статус.\n\n💎 Ответьте на одноразовое медиа до открытия. Сохранение зависит от доступа Telegram к файлу. Защищённые вложения пропускаются."
+        "<b>Планы с друзьями</b>\nОткрой /plans, выбери вопрос и отправь ссылку в свой чат. "
+        "Голос можно изменить. Опрос живёт сутки."
+        "\n\n<b>Журнал</b>\nСначала согласуй сохранение переписки с собеседниками. "
+        "Проверь срок хранения в /privacy."
+        f"\n1. Открой настройки Telegram → «Автоматизация чатов».\n2. Добавь <code>@{username}</code> "
+        "и выбери только нужные чаты.\n3. Открой /menu → Настройки → Статус."
+        "\n\nСтарая переписка не появится. Защищённые вложения пропускаются."
     )
-
 
 
 @dp.callback_query(F.data == "full_help")
@@ -1688,7 +1922,7 @@ async def cb_full_help(cb: CallbackQuery, bot: Bot):
     mark_funnel(cb.from_user.id, "guide")
     name = (await bot.me()).username
     await panel(cb, instructions(name), InlineKeyboardMarkup(inline_keyboard=[
-        [copy_username_button(name)], nav("🎬 Как это работает", "welcome"), [support_button()]
+        [copy_username_button(name)], nav("🎬 Демо", "demo"), nav("🔐 Приватность", "privacy"), [support_button()]
     ]))
 
 
@@ -1714,11 +1948,8 @@ async def cb_skip_msg(cb: CallbackQuery):
 async def cmd_menu(msg: Message):
     if msg.chat.type != "private":
         return
-    await msg.answer(
-        USP + "\n\n📊 Журнал и настройки",
-        parse_mode="HTML",
-        reply_markup=menu_inline(msg.from_user.id),
-    )
+    await msg.answer(welcome_caption(msg.from_user.id), parse_mode="HTML",
+                     reply_markup=InlineKeyboardMarkup(inline_keyboard=home_rows(msg.from_user.id)))
 
 
 @dp.callback_query(F.data == "menu_status")
@@ -2407,7 +2638,7 @@ async def on_connection(conn: BusinessConnection, bot: Bot):
         if conn.is_enabled:
             await bot.send_message(
                 user_chat_id,
-                "✅ <b>3 из 3 · Подключение активно</b>\nЖурнал готов. Проверить его можно через /menu.",
+                "✅ <b>Подключение активно</b>\nЖурнал готов. Проверить его можно через /menu.",
                 parse_mode="HTML",
                 reply_markup=bottom_menu(),
             )
@@ -2459,6 +2690,13 @@ async def handle_owner_reply(msg: Message, bot: Bot, owner: int, target: int) ->
             await bot.send_message(target, notice)
             return "Пустое исходное сообщение."
         return "В ответе нет поддерживаемого медиа."
+
+    flagged = bool(getattr(r, "has_protected_content", False))
+    stored = rec is not None and rec["file_path"] == PROTECTED_SENTINEL
+    if flagged or stored:
+        source = "Telegram и база" if flagged and stored else "Telegram" if flagged else "только база"
+        await bot.send_message(target, "🔒 Вложение защищено. Покупка не снимет защиту.")
+        return f"Пропущено защищённое вложение — {media_type_ru(known_kind)} ({source})."
 
     missing = "Telegram не передал файл в ответе. Сохранить его сейчас невозможно."
     if not has_active_sub(owner):
@@ -2671,6 +2909,8 @@ async def set_commands(bot: Bot):
         BotCommand(command="promo", description="Промокоды"),
         BotCommand(command="start", description="Запуск и инструкция"),
         BotCommand(command="menu", description="Главное меню"),
+        BotCommand(command="plans", description="Планы с друзьями"),
+        BotCommand(command="privacy", description="Мои данные и автоочистка"),
         BotCommand(command="invite", description="Пригласить друзей"),
         BotCommand(command="subscribe", description="Подписка"),
     ]
@@ -2685,6 +2925,7 @@ async def set_commands(bot: Bot):
         admin_cmds = public_cmds + [
             BotCommand(command="funnel", description="Воронка от запуска до оплаты"),
             BotCommand(command="traffic", description="Источники новых пользователей"),
+            BotCommand(command="daily", description="Сводка и возвраты за день"),
             BotCommand(command="vpnstats", description="VPN и Premium · статистика"),
             BotCommand(command="stats", description="Статистика (админ)"),
             BotCommand(command="users", description="Пользователи (админ)"),
@@ -2756,7 +2997,7 @@ async def notify_owner(bot, uid, now):
     active = connected(uid)
     lines = []
     if started and not first and not active and not sent and 86400 <= now-started < 172800:
-        lines.append("Подключение ещё не завершено. Откройте /start → «Подключить бота».")
+        lines.append("Подключение ещё не завершено. Откройте /menu → «Журнал».")
         sent = 1
     if expiry and expiry != warned and uid != ADMIN_ID:
         try:
@@ -2783,6 +3024,14 @@ async def notify_owner(bot, uid, now):
 async def maintenance(bot):
     while True:
         try:
+            now = int(time.time())
+            friends.clean(db, now)
+            with db:
+                db.execute("DELETE FROM product_days WHERE day<?", (pulse.midnight(now) - 7*pulse.DAY,))
+            try:
+                await daily_delivery(bot, now)
+            except (TelegramAPIError, TimeoutError, OSError) as exc:
+                print("Daily digest:", type(exc).__name__)
             rows = db.execute("SELECT owner_id,keep_days,reminders FROM journal_preferences WHERE keep_days>0 OR reminders=1").fetchall()
             for uid, days, enabled in rows:
                 try:

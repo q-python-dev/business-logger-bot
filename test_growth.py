@@ -73,7 +73,8 @@ class Growth(unittest.IsolatedAsyncioTestCase):
     def test_only_first_start(self):
         token = m.invite_payload(901)
         self.assertEqual(token, m.invite_payload(901))
-        self.assertIn(token, str(m.start_inline("Ultra_Modex_bot", 901)))
+        self.assertIn("invite", str(m.start_inline("Ultra_Modex_bot", 901)))
+        self.assertIn(token, m.share_button("Ultra_Modex_bot", m.invite_payload(901)).url)
         self.assertEqual(m.invite_payload(77), "share")
         m.track_first_start(902, "/start yt")
         m.upsert_conn("existing", 903, 903, True)
@@ -318,7 +319,7 @@ class Growth(unittest.IsolatedAsyncioTestCase):
         bot = AsyncMock()
         now = int(m.time.time())
         m.track_first_start(uid, "/start")
-        self.assertIn("1 из 3", m.welcome_caption(uid))
+        self.assertIn("Журнал отключён", m.welcome_caption(uid))
         await m.notify_owner(bot, uid, now+87000)
         bot.send_message.assert_not_awaited()
         m.set_reminders(uid, True)
@@ -401,11 +402,12 @@ class Growth(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(blocks[0]["type"], "animation")
             self.assertIn(blocks[0]["animation"]["media"].removeprefix("attach://"), files)
             rows = [b["buttons"] for b in blocks if b["type"] == "buttons"]
-            self.assertEqual([len(row) for row in rows], [1, 2, 2, 1])
+            self.assertEqual([len(row) for row in rows], [1, 2, 1, 1, 2, 2])
             self.assertEqual(rows[0][0]["style"], "success")
-            self.assertEqual(rows[0][0]["web_app"]["url"], "https://example.org/app")
-            self.assertEqual([b["callback_data"] for row in rows[1:] for b in row],
-                             ["setup", "sub_menu", "invite", "full_help", "journal"])
+            self.assertEqual(rows[2][0]["web_app"]["url"], "https://example.org/app")
+            self.assertEqual([b.get("callback_data") for row in rows for b in row],
+                             ["plans", "demo", "setup", None, "sub_menu",
+                              "invite", "privacy", "journal", "full_help"])
             blocks[0]["animation"] = dict(file_id="abc", file_unique_id="xyz",
                                           width=1920, height=1080, duration=7)
             msg = SimpleNamespace(rich_message=RichMessage.model_validate(body),
@@ -430,7 +432,8 @@ class Growth(unittest.IsolatedAsyncioTestCase):
             await m.send_welcome(bot, 803, "Ultra_Modex_bot")
             content = bot.send_rich_message.await_args.kwargs["rich_message"]
             self.assertEqual(content.blocks[0].type, "photo")
-            self.assertEqual(content.blocks[-4].buttons[0].callback_data, "menu_last")
+            self.assertEqual([b.buttons[0].callback_data for b in content.blocks if b.type == "buttons"],
+                             ["plans", "demo", "sub_menu", "invite", "journal"])
             bot.send_rich_message.side_effect = m.TelegramNotFound(method=None, message="unknown method")
             await m.send_welcome(bot, 803, "Ultra_Modex_bot")
             bot.send_photo.assert_awaited_once()
