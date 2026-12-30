@@ -33,11 +33,9 @@ from aiogram.types import (
     RichMessageButton,
     RichTextBold,
     RichTextCode,
-    KeyboardButton,
     LabeledPrice,
     Message,
     PreCheckoutQuery,
-    ReplyKeyboardMarkup,
     SuccessfulPayment,
     WebAppInfo,
 )
@@ -779,12 +777,6 @@ def support_button() -> InlineKeyboardButton:
     return InlineKeyboardButton(text="🆘 Поддержка", url=SUPPORT_URL)
 
 
-def bottom_menu():
-    return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="Меню")]], resize_keyboard=True
-    )
-
-
 def invite_payload(uid):
     if not uid or uid <= 0 or uid == ADMIN_ID:
         return "share"
@@ -844,7 +836,7 @@ def skip_inline():
 
 def menu_inline(owner_id: int):
     log_own = get_log_own(owner_id)
-    toggle_label = f"⚙️ Учитывать мои правки и удаления: {'ВКЛ' if log_own else 'ВЫКЛ'}"
+    toggle_label = f"⚙️ Мои правки и удаления · {'ВКЛ' if log_own else 'ВЫКЛ'}"
     sub = has_active_sub(owner_id)
     sub_label = "💎 Подписка: активна" if sub else "💎 Подписка: нет"
     return InlineKeyboardMarkup(
@@ -869,12 +861,12 @@ def menu_inline(owner_id: int):
     )
 
 
-def help_inline():
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [support_button()],
-        ]
-    )
+def help_inline(username=None):
+    rows = []
+    if username:
+        rows.extend([[copy_username_button(username)], nav("🎬 Демо", "demo"),
+                     nav("🔐 Приватность", "privacy")])
+    return InlineKeyboardMarkup(inline_keyboard=[*rows, [support_button()]])
 
 
 def sub_lock_inline(uid=None):
@@ -1063,7 +1055,8 @@ def rich_panel(text, rows, banner=None, *, main_menu=False):
                 text=b.text, callback_data=b.callback_data, url=b.url,
                 web_app=b.web_app, copy_text=b.copy_text,
                 style="success" if main_menu and i == 0 else
-                      "danger" if b.callback_data == "confirm_clear" else None,
+                      "danger" if b.callback_data == "confirm_clear" else
+                      "primary" if b.callback_data in {"demo_edit", "setup_check"} else None,
             )
             for b in row
         ]
@@ -1076,6 +1069,8 @@ def rich_home(uid, banner=None):
 
 
 def current_banner(message):
+    if not message.rich_message:
+        return None
     for block in message.rich_message.blocks:
         if block.type == "animation":
             return InputRichBlockAnimation(animation=InputMediaAnimation(media=block.animation.file_id))
@@ -1084,36 +1079,27 @@ def current_banner(message):
     return None
 
 
-async def edit_rich_panel(message, content):
-    try:
-        return await message.edit_text(rich_message=content, parse_mode=None)
-    except TelegramBadRequest as exc:
-        if "message is not modified" not in str(exc).lower():
-            raise
-
-
-async def panel(cb, text, reply_markup=None, back="home"):
-    msg = cb.message
+def panel_rows(reply_markup, back):
     rows = list(reply_markup.inline_keyboard) if reply_markup else []
-    if back:
+    if back and not any(b.callback_data == "home" for row in rows for b in row):
+        if back == "home":
+            rows.append(nav("‹ Главное меню", "home"))
+        else:
+            rows.append(nav("‹ Назад", back) + nav("Главное меню", "home"))
+    return rows
+
+
+async def panel(cb, text, reply_markup=None, back="home", *, main_menu=False):
+    msg = cb.message
+    if back == "home":
         if msg.rich_message:
             previous = [b.buttons for b in msg.rich_message.blocks if b.type == "buttons"]
         else:
             previous = msg.reply_markup.inline_keyboard if msg.reply_markup else []
-        if back == "home" and any(b.callback_data == "menu_status" for row in previous for b in row):
+        if any(b.callback_data == "menu_status" for row in previous for b in row):
             back = "journal"
-        rows.append(nav("‹ Назад", back))
-    if msg.rich_message:
-        return await edit_rich_panel(msg, rich_panel(text, rows, current_banner(msg)))
-    kb = InlineKeyboardMarkup(inline_keyboard=rows)
-    try:
-        if msg.animation or msg.photo or msg.video or msg.document:
-            await msg.edit_caption(caption=text, parse_mode="HTML", reply_markup=kb)
-        else:
-            await msg.edit_text(text, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
-    except TelegramBadRequest as exc:
-        if "message is not modified" not in str(exc).lower():
-            raise
+    return await send_panel(msg.bot, msg.chat.id, text, reply_markup, back=back,
+                            message=msg, main_menu=main_menu)
 
 
 def connected(uid):
@@ -1133,8 +1119,8 @@ def welcome_caption(uid):
 async def setup_panel(cb: CallbackQuery, bot: Bot):
     uid = cb.from_user.id
     active = connected(uid)
-    await cb.answer("Подключение активно" if active else
-                    "Подключение ещё не получено" if cb.data == "setup_check" else None)
+    await acknowledge_navigation(cb, "Подключение активно" if active else
+                                 "Подключение ещё не получено" if cb.data == "setup_check" else None)
     if active:
         return await panel(cb, "<b>✅ Подключение активно</b>\n\n"
                            "Проверьте журнал на тестовом сообщении в выбранном чате.",
@@ -1155,22 +1141,21 @@ async def setup_panel(cb: CallbackQuery, bot: Bot):
 
 @dp.callback_query(F.data == "home")
 async def home(cb: CallbackQuery, bot: Bot):
-    await cb.answer()
-    if cb.message.rich_message:
-        return await edit_rich_panel(cb.message, rich_home(cb.from_user.id, current_banner(cb.message)))
-    await panel(cb, welcome_caption(cb.from_user.id), start_inline((await bot.me()).username, cb.from_user.id), None)
+    await acknowledge_navigation(cb)
+    uid = cb.from_user.id
+    return await panel(cb, welcome_caption(uid), kb_rows(home_rows(uid)), back=None, main_menu=True)
 
 
 @dp.callback_query(F.data == "journal")
 async def journal(cb: CallbackQuery):
-    await cb.answer()
-    await panel(cb, "📊 <b>Журнал и настройки</b>", menu_inline(cb.from_user.id), None)
+    await acknowledge_navigation(cb)
+    await panel(cb, "<b>📊 Журнал и настройки</b>", menu_inline(cb.from_user.id), None)
 
 
 @dp.callback_query(F.data == "promo_help")
 async def promo_help(cb: CallbackQuery):
-    await cb.answer()
-    await panel(cb, "🎟 <b>Активация промокода</b>\n\nОтправьте <code>/promo КОД</code>, заменив КОД своим промокодом. Дни добавятся к остатку подписки.", back="sub_menu")
+    await acknowledge_navigation(cb)
+    await panel(cb, "<b>🎟 Активация промокода</b>\n\nОтправьте <code>/promo КОД</code>, заменив КОД своим промокодом. Дни добавятся к остатку подписки.", back="sub_menu")
 
 
 def welcome_banners(sources, username):
@@ -1182,36 +1167,82 @@ def welcome_banners(sources, username):
     yield None
 
 
-async def send_welcome(bot, chat_id, username):
-    path = ROOT / WELCOME_VIDEO_PATH
-    sources = [WELCOME_VIDEO_URL] if WELCOME_VIDEO_URL else []
-    if path.is_file():
-        sources.append(FSInputFile(path))
-    # Button blocks belong to the message body. No reply_markup on this path.
-    for banner in welcome_banners(sources, username):
+# Cache only the configured welcome animation, never messages or per-user data.
+_welcome_video_ids = {}
+
+
+async def send_panel(bot, chat_id, text, reply_markup=None, *, back="home",
+                     message=None, main_menu=False, username=None):
+    rows = panel_rows(reply_markup, back)
+    # Legacy standalone media cannot be converted with editMessageText.
+    if (message and not message.rich_message
+            and (message.animation or message.photo or message.video or message.document)):
+        message = None
+    editing_rich = bool(message and message.rich_message)
+    cached = _welcome_video_ids.get(bot.id)
+    if editing_rich:
+        banner = current_banner(message)
+        banners = (banner, None) if banner else (None,)
+    else:
+        username = username or (await bot.me()).username
+        sources = [cached] if cached else []
+        if WELCOME_VIDEO_URL and WELCOME_VIDEO_URL != cached:
+            sources.append(WELCOME_VIDEO_URL)
+        path = ROOT / WELCOME_VIDEO_PATH
+        if path.is_file():
+            sources.append(FSInputFile(path))
+        banners = welcome_banners(sources, username)
+
+    for banner in banners:
+        content = rich_panel(text, rows, banner, main_menu=main_menu)
         try:
-            return await bot.send_rich_message(
-                chat_id=chat_id, rich_message=rich_home(chat_id, banner)
-            )
+            if message:
+                result = await message.edit_text(rich_message=content, parse_mode=None)
+            else:
+                result = await bot.send_rich_message(chat_id=chat_id, rich_message=content)
+            if not editing_rich and banner and banner.type == "animation" and isinstance(result, Message):
+                saved = current_banner(result)
+                if saved and saved.type == "animation":
+                    _welcome_video_ids[bot.id] = saved.animation.media
+            return result
         except TelegramNotFound:
             break
         except (TelegramBadRequest, OSError) as exc:
-            print("Rich welcome rejected:", type(exc).__name__, banner.type if banner else "text")
+            reason = str(exc).lower()
+            if "message is not modified" in reason:
+                return
+            if message and ("message can't be edited" in reason or "message to edit not found" in reason):
+                return await send_panel(bot, chat_id, text, kb_rows(rows), back=None, main_menu=main_menu)
+            if (not editing_rich and cached and banner and banner.type == "animation"
+                    and banner.animation.media == cached and _welcome_video_ids.get(bot.id) == cached):
+                _welcome_video_ids.pop(bot.id, None)
+            print("Panel rejected:", type(exc).__name__, banner.type if banner else "text")
 
-    caption = welcome_caption(chat_id)
-    kb = start_inline(username, chat_id)
-    for source in sources:
+    # Compatibility for Bot API servers that do not support rich messages.
+    kb = kb_rows(rows)
+    if message and not editing_rich:
         try:
-            return await bot.send_animation(
-                chat_id,
-                animation=source,
-                caption=caption,
-                parse_mode="HTML",
-                reply_markup=kb,
-            )
-        except (TelegramAPIError, OSError, TimeoutError) as exc:
-            print("welcome failed", type(exc).__name__)
-    return await send_card(bot, chat_id, username, caption, kb)
+            return await message.edit_text(text, parse_mode="HTML", reply_markup=kb,
+                                           disable_web_page_preview=True)
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
+            return
+    if main_menu and not editing_rich:
+        for source in sources:
+            try:
+                return await bot.send_animation(chat_id, animation=source, caption=text,
+                                                parse_mode="HTML", reply_markup=kb)
+            except (TelegramBadRequest, TelegramNotFound, OSError):
+                continue
+        return await send_card(bot, chat_id, username, text, kb)
+    return await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb,
+                                  disable_web_page_preview=True)
+
+
+async def send_welcome(bot, chat_id, username):
+    return await send_panel(bot, chat_id, welcome_caption(chat_id), start_inline(username, chat_id),
+                            back=None, main_menu=True, username=username)
 
 
 SOURCES = {
@@ -1328,12 +1359,11 @@ async def show_invites(bot, uid, cb=None):
         "За пробный тариф и повторные покупки дни не начисляются.\n\n"
         f"Новых пользователей — {count}\nБонусов за подключение — {connected}\nНачислено дней — {days}"
     )
+    text = f"<b>🎁 Пригласить друзей</b>\n\n{terms}\n\nhttps://t.me/{username}?start={payload}"
+    kb = kb_rows([[share_button(username, payload)]])
     if cb:
-        return await panel(cb, f"🎁 Пригласить друзей\n\n{terms}\n\nhttps://t.me/{username}?start={payload}", InlineKeyboardMarkup(inline_keyboard=[[share_button(username, payload)]]))
-    await bot.send_message(
-        uid, f"🎁 Пригласить друзей\n\n{terms}\n\nhttps://t.me/{username}?start={payload}",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[share_button(username, payload)]]),
-    )
+        return await panel(cb, text, kb)
+    await send_panel(bot, uid, text, kb, username=username)
 
 
 @dp.message(Command("invite"))
@@ -1342,10 +1372,10 @@ async def cmd_invite(msg: Message, bot: Bot):
         await show_invites(bot, msg.from_user.id)
 
 
-async def acknowledge_navigation(cb: CallbackQuery):
-    """An expired Telegram acknowledgement must not block read-only navigation."""
+async def acknowledge_navigation(cb: CallbackQuery, text=None):
+    """An expired Telegram acknowledgement must not block the menu refresh."""
     try:
-        await cb.answer()
+        await cb.answer(text)
     except TelegramBadRequest as exc:
         reason = exc.message.lower()
         if "query is too old" not in reason and "query id is invalid" not in reason:
@@ -1626,8 +1656,8 @@ async def claim_gift(cb: CallbackQuery):
     expiry = redeem_gift(cb.from_user.id, cb.data[7:])
     if not expiry:
         return await cb.answer("Подарок недоступен или уже активирован.", show_alert=True)
-    await cb.answer("Подарок активирован!")
-    await cb.message.edit_text(f"🎁 Подписка до {expiry:%d.%m.%Y %H:%M}. Открой /menu.")
+    await acknowledge_navigation(cb, "Подарок активирован!")
+    await panel(cb, f"<b>🎁 Подарок активирован</b>\n\nПодписка до {expiry:%d.%m.%Y %H:%M}.")
 
 
 def record_day(uid, event="visit"):
@@ -1726,8 +1756,7 @@ def poll_view(item):
 
 @dp.message(Command("plans"))
 async def cmd_plans(msg: Message):
-    text, kb = plans_view(msg.from_user.id)
-    await msg.answer(text, reply_markup=kb, parse_mode="HTML")
+    await send_panel(msg.bot, msg.chat.id, *plans_view(msg.from_user.id))
 
 
 async def open_plan(msg, bot, code):
@@ -1735,12 +1764,10 @@ async def open_plan(msg, bot, code):
     try:
         item = friends.view(db, uid, code, int(time.time()), (await bot.me()).username)
     except ValueError as exc:
-        return await msg.answer(str(exc), reply_markup=kb_rows([nav("Мои планы", "plans"),
-                                                               nav("Главное меню", "home")]))
+        return await send_panel(bot, msg.chat.id, esc(str(exc)), kb_rows([nav("Мои планы", "plans")]))
     if not item["owner"]:
         record_day(uid, "joined")
-    text, kb = poll_view(item)
-    return await msg.answer(text, reply_markup=kb, parse_mode="HTML")
+    return await send_panel(bot, msg.chat.id, *poll_view(item))
 
 
 @dp.callback_query(F.data == "plans")
@@ -1822,8 +1849,7 @@ def privacy_view(uid):
 
 @dp.message(Command("privacy"))
 async def cmd_privacy(msg: Message):
-    text, kb = privacy_view(msg.from_user.id)
-    await msg.answer(text, parse_mode="HTML", reply_markup=kb)
+    await send_panel(msg.bot, msg.chat.id, *privacy_view(msg.from_user.id))
 
 
 @dp.callback_query(F.data == "privacy")
@@ -1868,18 +1894,17 @@ async def cmd_start(msg: Message, bot: Bot):
     if len(args) == 2 and (args[1] == "site_plans" or re.fullmatch(r"clip(?:0[1-9]|10)", args[1])):
         return await cmd_plans(msg)
     if len(args) == 2 and args[1] == "site_demo":
-        text, kb = demo_view(False)
-        return await msg.answer(text, reply_markup=kb, parse_mode="HTML")
+        return await send_panel(bot, msg.chat.id, *demo_view(False))
     if len(args) == 2 and args[1].startswith("gift_"):
         code = args[1][5:]
         gift = db.execute("SELECT buyer,plan FROM gifts WHERE code=? AND recipient IS NULL", (code,)).fetchone()
         if not gift:
-            return await msg.answer("Ссылка недействительна или подарок уже активирован.")
+            return await send_panel(bot, msg.chat.id, "Ссылка недействительна или подарок уже активирован.")
         if gift[0] == msg.from_user.id:
-            return await msg.answer("Перешли ссылку другу. Получить её снова можно через /gifts.")
+            return await send_panel(bot, msg.chat.id, "Перешли ссылку другу. Получить её снова можно через /gifts.")
         if msg.from_user.id == ADMIN_ID:
-            return await msg.answer("У тебя уже бессрочный доступ. Подарок не использован.")
-        return await msg.answer(f"🎁 Тебе подарили {PLANS[gift[1]][1]} дней Ultra Modex!",
+            return await send_panel(bot, msg.chat.id, "У тебя уже бессрочный доступ. Подарок не использован.")
+        return await send_panel(bot, msg.chat.id, f"🎁 Тебе подарили {PLANS[gift[1]][1]} дней Ultra Modex!",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[nav("Получить подарок", "redeem:" + code)]))
     await send_welcome(bot, msg.chat.id, (await bot.me()).username)
 
@@ -1887,7 +1912,7 @@ async def cmd_start(msg: Message, bot: Bot):
 
 @dp.callback_query(F.data == "welcome")
 async def replay(cb: CallbackQuery, bot: Bot):
-    await cb.answer()
+    await acknowledge_navigation(cb)
     await panel(cb, *demo_view(False), back=None)
 
 
@@ -1901,7 +1926,7 @@ async def cb_copy_username(cb: CallbackQuery, bot: Bot):
 async def cmd_help(msg: Message, bot: Bot):
     username = (await bot.me()).username
     mark_funnel(msg.from_user.id, "guide")
-    await send_card(bot, msg.chat.id, username, instructions(username), help_inline())
+    await send_panel(bot, msg.chat.id, instructions(username), help_inline(username), username=username)
 
 
 def instructions(username):
@@ -1918,20 +1943,17 @@ def instructions(username):
 
 @dp.callback_query(F.data == "full_help")
 async def cb_full_help(cb: CallbackQuery, bot: Bot):
-    await cb.answer()
+    await acknowledge_navigation(cb)
     mark_funnel(cb.from_user.id, "guide")
     name = (await bot.me()).username
-    await panel(cb, instructions(name), InlineKeyboardMarkup(inline_keyboard=[
-        [copy_username_button(name)], nav("🎬 Демо", "demo"), nav("🔐 Приватность", "privacy"), [support_button()]
-    ]))
+    await panel(cb, instructions(name), help_inline(name))
 
 
 @dp.message(Command("paysupport"))
 async def payment_help(msg: Message):
-    await msg.answer(
+    await send_panel(msg.bot, msg.chat.id,
         "По вопросам оплаты напишите в поддержку. Укажите дату, сумму и номер операции из квитанции Stars.",
-        reply_markup=help_inline(),
-    )
+        help_inline())
 
 
 @dp.callback_query(F.data == "skip_msg")
@@ -1948,12 +1970,12 @@ async def cb_skip_msg(cb: CallbackQuery):
 async def cmd_menu(msg: Message):
     if msg.chat.type != "private":
         return
-    await msg.answer(welcome_caption(msg.from_user.id), parse_mode="HTML",
-                     reply_markup=InlineKeyboardMarkup(inline_keyboard=home_rows(msg.from_user.id)))
+    await send_welcome(msg.bot, msg.chat.id, (await msg.bot.me()).username)
 
 
 @dp.callback_query(F.data == "menu_status")
 async def cb_status(cb: CallbackQuery):
+    await acknowledge_navigation(cb)
     uid = cb.from_user.id
     total, deleted = stats_for_owner(uid)
     conns = db.execute(
@@ -1980,11 +2002,11 @@ async def cb_status(cb: CallbackQuery):
         f"Подключения:\n{conn_lines}"
     )
     await panel(cb, text, back="journal")
-    await cb.answer()
 
 
 @dp.callback_query(F.data == "menu_last")
 async def cb_last(cb: CallbackQuery):
+    await acknowledge_navigation(cb)
     uid = cb.from_user.id
     rows = db.execute(
         "SELECT chat_id, message_id, username, text, media_type, deleted "
@@ -1992,7 +2014,7 @@ async def cb_last(cb: CallbackQuery):
         (uid,),
     ).fetchall()
     if not rows:
-        out = "Пока пусто."
+        out = "<b>🕘 События</b>\n\nПока пусто."
     else:
         lines = []
         for r in rows:
@@ -2006,7 +2028,6 @@ async def cb_last(cb: CallbackQuery):
             )
         out = "<b>🕘 Последние 10 событий</b>\n" + "\n".join(lines)
     await panel(cb, out, back="journal")
-    await cb.answer()
 
 
 @dp.callback_query(F.data == "toggle_log_own")
@@ -2016,21 +2037,13 @@ async def cb_toggle_log_own(cb: CallbackQuery):
         return await cb.answer("Сначала подключите бота", show_alert=True)
     new_val = not get_log_own(uid)
     set_log_own(uid, new_val)
-    if cb.message.rich_message:
-        await panel(cb, "📊 <b>Журнал и настройки</b>", menu_inline(uid), None)
-    else:
-        try:
-            await cb.message.edit_reply_markup(reply_markup=menu_inline(uid))
-        except TelegramBadRequest:
-            pass
-    await cb.answer(
-        f"Логирование моих действий: {'ВКЛ' if new_val else 'ВЫКЛ'}", show_alert=False
-    )
+    await acknowledge_navigation(cb, f"Мои правки и удаления · {'ВКЛ' if new_val else 'ВЫКЛ'}")
+    await panel(cb, "<b>📊 Журнал и настройки</b>", menu_inline(uid), None)
 
 
 @dp.callback_query(F.data == "menu_clear")
 async def ask_clear(cb: CallbackQuery):
-    await cb.answer()
+    await acknowledge_navigation(cb)
     await panel(cb,
         "Удалить весь журнал и сохранённые файлы? Подписка останется.",
         reply_markup=InlineKeyboardMarkup(
@@ -2068,8 +2081,8 @@ async def cb_clear(cb: CallbackQuery):
                 print("media cleanup error:", exc)
     db.execute("DELETE FROM messages WHERE owner_id=?", (uid,))
     db.commit()
+    await acknowledge_navigation(cb)
     await panel(cb, "🧹 Журнал очищен.", back="journal")
-    await cb.answer()
 
 
 # ---------- подписка: меню и оплата ----------
@@ -2170,14 +2183,10 @@ async def show_sub_menu(bot: Bot, chat_id: int, uid: int, cb=None):
     kb.append(nav("🎟 Промокод", "promo_help"))
     kb.extend(app_rows())
     kb.append([support_button()])
+    text = "\n".join(lines)
     if cb:
-        return await panel(cb, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb))
-    await bot.send_message(
-        chat_id,
-        "\n".join(lines),
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb),
-    )
+        return await panel(cb, text, kb_rows(kb))
+    await send_panel(bot, chat_id, text, kb_rows(kb))
 
 
 def vpn_menu(uid):
@@ -2185,7 +2194,7 @@ def vpn_menu(uid):
     if not info:
         return "VPN временно недоступен.", None
     vpn.track_open(sys.modules[__name__], uid)
-    lines = ["🌐 <b>Ultra Modex VPN · Польша</b>", "До 3 устройств · без автопродления"]
+    lines = ["<b>🌐 Ultra Modex VPN · Польша</b>", "", "До 3 устройств · без автопродления"]
     rows = []
     if info["free_available"]:
         lines.append("🎁 Попробуй VPN на 72 часа без оплаты. Срок начнётся по нажатию.")
@@ -2212,8 +2221,7 @@ def vpn_menu(uid):
 @dp.message(Command("vpn"))
 async def cmd_vpn(msg: Message):
     if msg.chat.type == "private":
-        text, kb = vpn_menu(msg.from_user.id)
-        await msg.answer(text, parse_mode="HTML", reply_markup=kb)
+        await send_panel(msg.bot, msg.chat.id, *vpn_menu(msg.from_user.id))
 
 
 @dp.callback_query(F.data.in_({"vpn_menu", "vpn_link", "vpn_free"}) | F.data.startswith("order:"))
@@ -2224,7 +2232,7 @@ async def vpn_callback(cb: CallbackQuery, bot: Bot):
         return await cb.answer("Открой /vpn в личном чате с ботом.")
     if cb.data == "vpn_free":
         granted = vpn.claim_free(core, uid)
-        await cb.answer("VPN на 3 дня активирован!" if granted else "Бесплатный период уже недоступен.")
+        await acknowledge_navigation(cb, "VPN на 3 дня активирован!" if granted else "Бесплатный период уже недоступен.")
         text, kb = vpn_menu(uid)
         return await panel(cb, text, kb, back=None)
     if cb.data == "vpn_menu":
@@ -2258,8 +2266,8 @@ async def cmd_subscribe(msg: Message, bot: Bot):
 
 @dp.callback_query(F.data == "sub_menu")
 async def cb_sub_menu(cb: CallbackQuery, bot: Bot):
+    await acknowledge_navigation(cb)
     await show_sub_menu(bot, cb.message.chat.id, cb.from_user.id, cb)
-    await cb.answer()
 
 
 def can_buy(uid, plan):
@@ -2494,7 +2502,10 @@ def promo_action(uid, args):
 @dp.message(Command("promo"))
 async def cmd_promo(msg: Message):
     if msg.chat.type == "private" and msg.from_user:
-        await msg.answer(promo_action(msg.from_user.id, msg.text.split()[1:]), parse_mode=None)
+        result = promo_action(msg.from_user.id, msg.text.split()[1:])
+        if msg.from_user.id == ADMIN_ID:
+            return await msg.answer(result, parse_mode=None)
+        await send_panel(msg.bot, msg.chat.id, esc(result), kb_rows([nav("💎 Подписка", "sub_menu")]))
 
 
 def stats_summary():
@@ -2636,11 +2647,9 @@ async def on_connection(conn: BusinessConnection, bot: Bot):
 
     try:
         if conn.is_enabled:
-            await bot.send_message(
-                user_chat_id,
-                "✅ <b>Подключение активно</b>\nЖурнал готов. Проверить его можно через /menu.",
-                parse_mode="HTML",
-                reply_markup=bottom_menu(),
+            await send_panel(
+                bot, user_chat_id, "<b>✅ Подключение активно</b>\n\nЖурнал готов.",
+                kb_rows([nav("📊 Журнал и настройки", "journal")]),
             )
         else:
             await bot.send_message(
@@ -2958,7 +2967,7 @@ async def reminder_menu(cb: CallbackQuery):
     if cb.data != "reminders":
         set_reminders(uid, cb.data == "notify_on")
     on = preferences(uid)["reminders"]
-    await cb.answer()
+    await acknowledge_navigation(cb)
     await panel(cb, "<b>Напоминания " + ("включены" if on else "выключены") +
                 "</b>\n\nОдин раз через сутки после запуска, если вы не подключились, "
                 "за сутки до конца подписки и раз в неделю со статистикой журнала.",

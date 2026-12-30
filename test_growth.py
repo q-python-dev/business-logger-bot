@@ -112,7 +112,7 @@ class Growth(unittest.IsolatedAsyncioTestCase):
         bot = AsyncMock()
         bot.me.return_value = SimpleNamespace(username="Ultra_Modex_bot")
         await m.show_invites(bot, 901)
-        self.assertIn("Начислено дней — 44", bot.send_message.call_args.args[1])
+        self.assertIn("Начислено дней — 44", str(bot.send_rich_message.await_args.kwargs["rich_message"]))
 
     async def test_payment_rollback(self):
         m.track_first_start(902, "/start " + m.invite_payload(901))
@@ -145,8 +145,8 @@ class Growth(unittest.IsolatedAsyncioTestCase):
         bot = AsyncMock()
         bot.me.return_value = SimpleNamespace(username="Ultra_Modex_bot")
         await m.show_invites(bot, 901)
-        self.assertIn("Начислено дней — 10", bot.send_message.call_args.args[1])
-        self.assertIn("Бонусов за подключение — 1", bot.send_message.call_args.args[1])
+        self.assertIn("Начислено дней — 10", str(bot.send_rich_message.await_args.kwargs["rich_message"]))
+        self.assertIn("Бонусов за подключение — 1", str(bot.send_rich_message.await_args.kwargs["rich_message"]))
 
     async def test_payment_before_connection_and_two_friends(self):
         expiry = m.activate_sub(901, "month", 30)
@@ -411,7 +411,7 @@ class Growth(unittest.IsolatedAsyncioTestCase):
             blocks[0]["animation"] = dict(file_id="abc", file_unique_id="xyz",
                                           width=1920, height=1080, duration=7)
             msg = SimpleNamespace(rich_message=RichMessage.model_validate(body),
-                                  edit_text=AsyncMock(), chat=SimpleNamespace(type="private"))
+                                  edit_text=AsyncMock(), bot=bot, chat=SimpleNamespace(type="private", id=802))
             cb = SimpleNamespace(from_user=SimpleNamespace(id=802), message=msg,
                                  answer=AsyncMock(), data="setup")
             await m.setup_panel(cb, bot)
@@ -704,10 +704,13 @@ class Growth(unittest.IsolatedAsyncioTestCase):
         payload = msg.answer.call_args.args[0].split("?start=")[1]
         friend = SimpleNamespace(id=803)
         received = SimpleNamespace(chat=SimpleNamespace(type="private", id=803), from_user=friend,
-                                  text="/start " + payload, answer=AsyncMock(), edit_text=AsyncMock())
+                                  bot=bot, rich_message=None, reply_markup=None, text="/start " + payload,
+                                  animation=None, photo=None, video=None, document=None,
+                                  answer=AsyncMock(), edit_text=AsyncMock())
         await m.cmd_start(received, bot)
         self.assertIsNone(m.get_sub(803))
-        button = received.answer.call_args.kwargs["reply_markup"].inline_keyboard[0][0]
+        content = bot.send_rich_message.await_args.kwargs["rich_message"]
+        button = next(b.buttons[0] for b in content.blocks if b.type == "buttons")
         cb = SimpleNamespace(from_user=friend, data=button.callback_data, message=received, answer=AsyncMock())
         await m.claim_gift(cb)
         self.assertTrue(m.has_active_sub(803))

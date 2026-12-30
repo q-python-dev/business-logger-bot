@@ -218,17 +218,17 @@ class VPN(unittest.IsolatedAsyncioTestCase):
     async def test_expired_notice_buttons(self):
         bot = AsyncMock()
         bot.me.return_value = SimpleNamespace(username="Ultra_Modex_bot")
-        msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=21), rich_message=None,
+        msg = SimpleNamespace(bot=bot, chat=SimpleNamespace(type="private", id=21), rich_message=None,
                               animation=None, photo=None, video=None, document=None,
                               reply_markup=None, edit_text=AsyncMock())
         cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=21), data="invite",
                              answer=AsyncMock(side_effect=m.TelegramBadRequest(
                                  method=None, message="Bad Request: query is too old and response timeout expired or query ID is invalid")))
         await m.cb_invite(cb, bot)
-        self.assertIn("Пригласить друзей", msg.edit_text.call_args.args[0])
+        self.assertIn("Пригласить друзей", str(msg.edit_text.await_args.kwargs["rich_message"]))
         cb.data = "vpn_menu"
         await m.vpn_callback(cb, bot)
-        self.assertIn("Ultra Modex VPN", msg.edit_text.call_args.args[0])
+        self.assertIn("Ultra Modex VPN", str(msg.edit_text.await_args.kwargs["rich_message"]))
         cb.answer.side_effect = m.TelegramBadRequest(method=None, message="other bad request")
         with self.assertRaises(m.TelegramBadRequest):
             await m.cb_invite(cb, bot)

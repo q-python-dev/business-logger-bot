@@ -103,28 +103,34 @@ class Friends(unittest.IsolatedAsyncioTestCase):
                                                            chat_instance="local", message=message))
                     send.reset_mock()
                     await m.dp.feed_update(bot, Update(update_id=1, **update))
-                    return send.await_args.args[0]
+                    method = send.await_args.args[0]
+                    self.assertIsNone(method.reply_markup)
+                    blocks = method.rich_message.blocks
+                    return SimpleNamespace(
+                        text="\n".join(str(b.text) for b in blocks if b.type == "paragraph"),
+                        rows=[b.buttons for b in blocks if b.type == "buttons"],
+                    )
 
                 menu = await run(801, "/menu")
-                self.assertEqual(menu.reply_markup.inline_keyboard[0][0].callback_data, "plans")
-                self.assertIn("newplan:fun", str((await run(801, "/plans")).reply_markup))
+                self.assertEqual(menu.rows[0][0].callback_data, "plans")
+                self.assertIn("newplan:fun", str((await run(801, "/plans")).rows))
                 new = await run(801, "newplan:fun")
                 code = friends.owned(m.db, 801, self.now)[0]["code"]
-                self.assertIn("finish:" + code, str(new.reply_markup))
+                self.assertIn("finish:" + code, str(new.rows))
                 guest = await run(802, "/start plan_" + code)
-                self.assertNotIn("finish:", str(guest.reply_markup))
-                self.assertIn("vote:" + code, str(guest.reply_markup))
+                self.assertNotIn("finish:", str(guest.rows))
+                self.assertIn("vote:" + code, str(guest.rows))
                 await run(802, "vote:" + code + ":0")
                 result = await run(801, "plan:" + code)
                 self.assertIn("Голосов — 1", result.text)
                 self.assertNotIn("Private", result.text)
-                self.assertNotIn("Убрать мой голос", str(result.reply_markup))
-                self.assertIn("Да, завершить", str((await run(801, "finish:" + code)).reply_markup))
+                self.assertNotIn("Убрать мой голос", str(result.rows))
+                self.assertIn("Да, завершить", str((await run(801, "finish:" + code)).rows))
                 self.assertFalse(friends.available(m.db, code, self.now)["closed"])
                 await run(801, "close:" + code)
                 self.assertTrue(friends.available(m.db, code, self.now)["closed"])
-                self.assertIn("newplan:", str((await run(803, "/start site_plans")).reply_markup))
-                self.assertIn("newplan:", str((await run(805, "/start clip01")).reply_markup))
+                self.assertIn("newplan:", str((await run(803, "/start site_plans")).rows))
+                self.assertIn("newplan:", str((await run(805, "/start clip01")).rows))
                 self.assertIn("вымышленный", (await run(804, "/start site_demo")).text)
                 self.assertIn("19:00", (await run(804, "demo_edit")).text)
                 events = m.db.execute("SELECT event FROM product_days WHERE uid=802")
