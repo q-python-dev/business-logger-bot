@@ -2700,13 +2700,6 @@ async def handle_owner_reply(msg: Message, bot: Bot, owner: int, target: int) ->
             return "Пустое исходное сообщение."
         return "В ответе нет поддерживаемого медиа."
 
-    flagged = bool(getattr(r, "has_protected_content", False))
-    stored = rec is not None and rec["file_path"] == PROTECTED_SENTINEL
-    if flagged or stored:
-        source = "Telegram и база" if flagged and stored else "Telegram" if flagged else "только база"
-        await bot.send_message(target, "🔒 Вложение защищено. Покупка не снимет защиту.")
-        return f"Пропущено защищённое вложение — {media_type_ru(known_kind)} ({source})."
-
     missing = "Telegram не передал файл в ответе. Сохранить его сейчас невозможно."
     if not has_active_sub(owner):
         notice = "🔒 Для сохранения медиа нужна подписка."
